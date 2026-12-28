@@ -104,23 +104,37 @@ pub fn scale_for(full: u64, want: u64) -> u32 {
     8
 }
 
-priv fn decode(jpeg: [u8], want_h: u64, inline: bool) -> Option<(Frame, (u64, u64))> {
-    let caps = image.Caps {}
-    let .Some(head) = image.probe(jpeg, caps) else { return .None }
+/// The size to decode a `w` by `h` picture to when it is shown `want` pixels tall.
+pub fn size_for(w: u64, h: u64, want: u64) -> (u64, u64) {
+    if want == 0 || want >= h { return (w, h) }
+    (std.num.max((w * want + h / 2) / h, 1), want)
+}
+
+pub fn decode(chip: u64, jpeg: [u8], want_h: u64, inline: bool) -> Option<(Frame, (u64, u64))> needs { coven.chip.Chip } {
+    let .Some(head) = image.probe(jpeg, image.Caps {}) else { return .None }
     let full = (head.w.to_u64(), head.h.to_u64())
-    let scale = scale_for(full.1, want_h)
-    let half = scale == 4
-    let .Some(img) = (try image.jpeg_decode(jpeg, caps, if half { 8 } else { scale })).ok() else { return .None }
-    if half {
-        img = image.Image { w: img.w / 2, h: img.h / 2, pixels: coven.shrink.halve(img.pixels, full.0, full.1) }
+    let (w, h) = size_for(full.0, full.1, want_h)
+    let img = image.Image { w: w.to_u32(), h: h.to_u32(), pixels: Vec.filled<u8>(w * h * 4, 0) }
+    if coven.chip.Chip.decode(chip, jpeg, head.w, head.h, img.w, img.h, mut img.pixels.slice_mut(0, w * h * 4)) == 0 {
+        let .Some(plain) = decode_plain(jpeg, full, want_h) else { return .None }
+        img = plain
     }
     let packed = if inline { coven.kitty.pack(img.pixels) } else { "" }
     .Some((Frame { w: img.w, h: img.h, pixels: img.pixels, packed }, full))
 }
 
+/// Decodes without the hardware, for pictures that it refuses.
+priv fn decode_plain(jpeg: [u8], full: (u64, u64), want_h: u64) -> Option<image.Image> {
+    let scale = scale_for(full.1, want_h)
+    let half = scale == 4
+    let .Some(img) = (try image.jpeg_decode(jpeg, image.Caps {}, if half { 8 } else { scale })).ok() else { return .None }
+    if !half { return .Some(img) }
+    .Some(image.Image { w: img.w / 2, h: img.h / 2, pixels: coven.shrink.halve(img.pixels, full.0, full.1) })
+}
+
 /// Keeps `slots[i]` filled with the phone's newest picture until cancelled.
 pub fn watch(phone: Phone, i: u64, slots: view Mutex<Vec<Slot>>, inline: bool, waker: terminal.Waker, token: std.tasks.CancelToken)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, terminal.TermWakeSys } {
+    needs { coven.chip.Chip, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, terminal.TermWakeSys } {
     while !token.is_cancelled() {
         let _: Option<()> = try stream_once(phone, i, slots, inline, waker)
         slots.with { mut all => all[i].screen_up = false }
@@ -130,12 +144,14 @@ pub fn watch(phone: Phone, i: u64, slots: view Mutex<Vec<Slot>>, inline: bool, w
 }
 
 priv fn stream_once(phone: Phone, i: u64, slots: view Mutex<Vec<Slot>>, inline: bool, waker: terminal.Waker)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, terminal.TermWakeSys }
+    needs { coven.chip.Chip, std.sys.Net, std.sys.Poll, std.sys.Clock, terminal.TermWakeSys }
     fails { http.ClientError, coven.mjpeg.Broken } {
     provide { http.TlsNone, http.LiteralLookup } {
         let s = http.HttpStream.open(http.ClientRequest.get(phone.screen_url).with_timeout(http.ClientTimeout.streaming()), local_stream())?
         defer http.HttpStream.close(move s)
         if !s.is_ok() { return }
+        let chip = coven.chip.Chip.open()
+        defer coven.chip.Chip.close(chip)
         let reader = coven.mjpeg.Reader.new()
         // The picture last decoded, and the detail it was decoded for.
         let last: (Vec<u8>, u64) = ([], 0)
@@ -145,7 +161,7 @@ priv fn stream_once(phone: Phone, i: u64, slots: view Mutex<Vec<Slot>>, inline: 
             let want_h = slots.with { mut all => all[i].want_h }
             // A phone with a still screen sends the same picture again and again.
             if last.1 == want_h && last.0 == jpeg { continue }
-            let .Some(made) = decode(jpeg, want_h, inline) else { continue }
+            let .Some(made) = decode(chip, jpeg, want_h, inline) else { continue }
             last = (jpeg, want_h)
             let (frame, full) = made
             slots.with { mut all =>

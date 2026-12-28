@@ -59,7 +59,7 @@ priv fn parse(args: Vec<str>) -> Options fails { Misuse } {
 pub fn main() -> u8
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
     provide {
-        std.tasks.PoolTasks, std.os.Libc, std.os.ExitCleanup, coven.share.Shm,
+        std.tasks.PoolTasks, std.os.Libc, std.os.ExitCleanup, coven.share.Shm, coven.chip.Chip,
         terminal.HostSys, terminal.TermWakeSys, terminal.TermWakeCtlSys
     } { start() }
 }
@@ -67,7 +67,7 @@ pub fn main() -> u8
 priv fn start() -> u8
     needs {
         std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Env, std.sys.Stdio,
-        std.sys.Process, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup, coven.share.Shm,
+        std.sys.Process, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup, coven.share.Shm, coven.chip.Chip,
         terminal.HostSys, terminal.TermWakeSys, terminal.TermWakeCtlSys
     } {
     let options = parse(std.os.args()) catch {
@@ -116,7 +116,7 @@ priv fn start() -> u8
 priv fn watch(options: Options) -> u8
     needs {
         std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Env, std.sys.Stdio,
-        std.sys.Process, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup, coven.share.Shm,
+        std.sys.Process, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup, coven.share.Shm, coven.chip.Chip,
         terminal.HostSys, terminal.TermWakeSys, terminal.TermWakeCtlSys
     } {
     let phones = coven.feed.phones(options.url) catch {

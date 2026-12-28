@@ -1,0 +1,11 @@
+/// The Mac's hardware JPEG decoder, from `native/decode.c`.
+namespace coven.chip
+
+/// Safe to use from several tasks: the C code shares nothing between decoders.
+pub shareable extern service Chip {
+    /// A decoder for one stream. It must be closed.
+    fn open() -> u64 = "coven_decoder_open";
+    fn close(decoder: u64) = "coven_decoder_close";
+    /// Fills `out` with `to_w` by `to_h` RGBA pixels. 0 when the hardware can't decode the picture.
+    fn decode(decoder: u64, jpeg: [u8], from_w: u32, from_h: u32, to_w: u32, to_h: u32, mut out: [u8]) -> i32 = "coven_decode";
+}

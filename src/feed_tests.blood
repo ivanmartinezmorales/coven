@@ -25,6 +25,39 @@ test "decoding keeps at least the detail the tile needs" {
     assert scale_for(874, 2000) == 8
 }
 
+test "a picture is decoded no larger than it is shown" {
+    assert size_for(1206, 2622, 704) == (324, 704)
+    assert size_for(1206, 2622, 5000) == (1206, 2622)
+    assert size_for(1206, 2622, 0) == (1206, 2622)
+}
+
+test "the hardware decodes the right colours, and a broken picture is refused" {
+    provide { coven.chip.Chip } {
+        // Red on top, blue below.
+        let pixels: Vec<u8> = []
+        for y in 0..256 {
+            for _ in 0..128 {
+                let top = y < 128
+                pixels.push(if top { 250 } else { 10 })
+                pixels.push(20)
+                pixels.push(if top { 10 } else { 250 })
+                pixels.push(255)
+            }
+        }
+        let jpeg = image.jpeg_encode_420(image.Image { w: 128, h: 256, pixels }, 90)?
+        let chip = coven.chip.Chip.open()
+        defer coven.chip.Chip.close(chip)
+        let out = Vec.filled<u8>(64 * 128 * 4, 0)
+        assert coven.chip.Chip.decode(chip, jpeg, 128, 256, 64, 128, mut out.slice_mut(0, 64 * 128 * 4)) == 1
+        let high = (20 * 64 + 30) * 4
+        let low = (100 * 64 + 30) * 4
+        assert out[high] > 220 && out[high + 2] < 40 && out[high + 3] == 255
+        assert out[low] < 40 && out[low + 2] > 220
+        assert decode(chip, jpeg.view_of()[0..40], 128, false).is_none()
+        assert decode(chip, jpeg, 128, false).is_some()
+    }
+}
+
 /// Waits up to five seconds for `ready`, polling because the tasks under test use real sockets.
 priv fn eventually(ready: () -> bool) -> bool needs { std.sys.Clock } {
     for _ in 0..500 {
@@ -35,7 +68,7 @@ priv fn eventually(ready: () -> bool) -> bool needs { std.sys.Clock } {
 }
 
 test "pictures arrive from every phone and a touch reaches only its own" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.tasks.PoolTasks, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.tasks.PoolTasks, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc, coven.chip.Chip } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
