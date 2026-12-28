@@ -282,7 +282,15 @@ priv fn put(mut out: std.bytes.Bytes, shown: Option<coven.feed.Frame>, id: u64, 
         coven.kitty.draw_inline(mut out, id, f.w, f.h, t, f.packed)
         return true
     }
-    if (try std.sys.Fs.write(path, f.pixels)) is .Err(_) { return false }
+    if (try save(path, f.pixels)) is .Err(_) { return false }
     coven.kitty.draw_file(mut out, id, f.w, f.h, t, path)
     true
+}
+
+/// Writes a new file that only this user can read. `Fs.write` would wait for the disk to make the
+/// file crash-safe, which takes longer than decoding the picture.
+priv fn save(path: str, pixels: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    defer { std.sys.Fs.close(move fd) ?? () }
+    std.sys.Fs.write_all(fd, pixels.view_of())?
 }

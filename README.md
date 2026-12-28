@@ -53,7 +53,9 @@ npx serve-sim                     # leave this running
 
 Each phone has one task that reads its MJPEG stream and one that sends its input. The JPEG decoder shrinks each picture while decoding, so a phone shown small costs less. A phone's next picture is sent only after the terminal confirms the last one, and pictures that arrive in between are dropped, so a slow terminal never falls behind.
 
-With the drawn phones, which are capped at 30 pictures a second, four at once each ran at about 28 in Rex on an Apple Silicon Mac. Real simulators send larger pictures and will be slower to decode.
+In tests with iPhone-sized pictures, four streams ran at 59 frames per second each. [PERFORMANCE.md](PERFORMANCE.md) has the measurements and their limits.
+
+Quit with Ctrl+Q rather than closing the pane: closing it can leave one temporary picture per phone behind.
 
 ## Work on it
 
