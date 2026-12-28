@@ -1,0 +1,43 @@
+namespace coven.mjpeg
+
+priv fn part(body: str) -> str {
+    "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ${body.len()}\r\n\r\n$body\r\n"
+}
+
+test "a picture split at every byte still arrives whole" {
+    let wire = part("first picture")
+    let r = Reader.new()
+    let bytes = std.bytes.of_str(wire)
+    let got: Vec<Vec<u8>> = []
+    for i in 0..bytes.len() {
+        r.push(bytes.view_of()[i..i + 1])
+        if r.newest()? is .Some(p) { got.push(p) }
+    }
+    assert got.len() == 1
+    assert std.bytes.to_str(got[0])? == "first picture"
+}
+
+test "a backlog gives only the newest picture and keeps the partial one" {
+    let r = Reader.new()
+    let tail = part("three")
+    r.push(std.bytes.of_str("${part("one")}${part("two")}${tail[0..20]}"))
+    let .Some(p) = r.newest()? else { assert false }
+    assert std.bytes.to_str(p)? == "two"
+    assert r.newest()? is .None
+    r.push(std.bytes.of_str(tail[20..]))
+    let .Some(q) = r.newest()? else { assert false }
+    assert std.bytes.to_str(q)? == "three"
+}
+
+test "a picture that contains a blank line is not cut short" {
+    let r = Reader.new()
+    r.push(std.bytes.of_str(part("a\r\n\r\nb")))
+    let .Some(p) = r.newest()? else { assert false }
+    assert p.len() == 6
+}
+
+test "a part without a usable length is refused" {
+    let r = Reader.new()
+    r.push(std.bytes.of_str("--frame\r\nContent-Type: image/jpeg\r\n\r\nxx"))
+    assert (try r.newest()) is .Err(_)
+}

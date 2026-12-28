@@ -1,0 +1,39 @@
+namespace coven.wire
+
+priv fn text(m: Vec<u8>) -> str { std.bytes.to_str(m[1..]) ?? "" }
+
+test "a touch is a tag and fractions of the screen" {
+    let m = touch(.Begin, coven.layout.Point { x: 0.5, y: 0.25 })
+    assert m[0] == 3
+    assert text(m) == "{\"type\":\"begin\",\"x\":0.5,\"y\":0.25}"
+}
+
+test "whole numbers are still valid JSON numbers" {
+    let c = text(touch(.End, coven.layout.Point { x: 0.0, y: 1.0 }))
+    let j = std.json.Cursor.new(std.bytes.of_str(c))
+    assert j.field("y")?.as_f64()? == 1.0
+}
+
+test "a capital letter holds shift around the key" {
+    let sent = press('A', 0)
+    assert sent.len() == 4
+    assert text(sent[0]) == "{\"type\":\"down\",\"usage\":225}"
+    assert text(sent[1]) == "{\"type\":\"down\",\"usage\":4}"
+    assert text(sent[2]) == "{\"type\":\"up\",\"usage\":4}"
+    assert text(sent[3]) == "{\"type\":\"up\",\"usage\":225}"
+}
+
+test "punctuation lands on its US key" {
+    let cases: Vec<(u32, u32)> = [('-', 45), ('=', 46), ('\\', 49), (';', 51), ('\'', 52), ('/', 56), ('0', 39), ('9', 38)]
+    for (code, usage) in cases {
+        assert text(press(code, 0)[0]) == "{\"type\":\"down\",\"usage\":$usage}"
+    }
+    let shifted: Vec<(u32, u32)> = [('_', 45), ('?', 56), ('!', 30), (')', 39), ('$', 33), ('"', 52)]
+    for (code, usage) in shifted {
+        assert text(press(code, 0)[1]) == "{\"type\":\"down\",\"usage\":$usage}"
+    }
+}
+
+test "a character no US key types sends nothing" {
+    assert press(0x1f600, 0).len() == 0
+}

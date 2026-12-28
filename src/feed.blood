@@ -1,0 +1,192 @@
+/// The connections to serve-sim: one task streams each phone's screen, another sends its input.
+namespace coven.feed
+
+/// A phone that serve-sim is streaming.
+@derive(std.Eq, std.Show)
+pub struct Phone {
+    pub name: str
+    pub screen_url: str
+    pub input_url: str
+}
+
+/// One decoded picture as RGBA. `packed` holds the same pixels for [[coven.kitty.draw_inline]] when
+/// the terminal can't read files from this machine.
+pub struct Frame {
+    pub w: u32
+    pub h: u32
+    pub pixels: Vec<u8>
+    pub packed: str
+}
+
+/// What the tasks and the interface share about one phone.
+pub struct Slot {
+    /// The newest picture, until the interface takes it.
+    pub frame: Option<Frame>
+    /// The phone's real screen size in pixels, once known.
+    pub shape: Option<(u64, u64)>
+    /// How tall the picture is on the terminal, in pixels. Decoding stops at this much detail.
+    pub want_h: u64
+    /// Messages waiting to go to the phone.
+    pub outbox: Vec<Vec<u8>>
+    pub screen_up: bool
+    pub input_up: bool
+    /// Pictures decoded so far.
+    pub decoded: u64
+}
+
+pub fn Slot.new() -> Slot {
+    Slot { frame: .None, shape: .None, want_h: 0, outbox: [], screen_up: false, input_up: false, decoded: 0 }
+}
+
+/// Why the list of phones could not be read.
+@derive(std.Eq, std.Show)
+pub struct Unavailable { pub why: str }
+
+priv const RETRY_NS: u64 = 1_000_000_000
+/// How long the input task waits for the phone before it looks for new messages to send.
+priv const INPUT_TURN_NS: u64 = 4_000_000
+priv const SEND_LIMIT_NS: u64 = 2_000_000_000
+
+priv fn local_stream() -> http.StreamConfig {
+    http.StreamConfig { allow_http: true, allow_private_ips: true, read_chunk_bytes: 262_144 }
+}
+
+/// The phones that the serve-sim at `base` (such as `http://127.0.0.1:3200`) is streaming.
+pub fn phones(base: str) -> Vec<Phone>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Unavailable } {
+    let body = std.bytes.Bytes.new()
+    try {
+        provide { http.TlsNone, http.LiteralLookup } {
+            let s = http.HttpStream.open(http.ClientRequest.get("$base/grid/api"), local_stream())?
+            defer http.HttpStream.close(move s)
+            if !s.is_ok() { fail Unavailable { why: "$base answered with status ${s.status()}" } }
+            while s.next_chunk()? is .Some(chunk) { body.push_bytes(chunk) }
+        }
+    } catch {
+        http.ClientError.Request { .. } => fail Unavailable { why: "nothing is listening at $base" },
+        http.ClientError.Response { .. } => fail Unavailable { why: "$base did not answer like serve-sim" },
+        _ => ?,
+    }
+    parse_phones(base, body.view_of()) catch {
+        std.json.Bad { .. } => fail Unavailable { why: "$base did not answer like serve-sim" }
+    }
+}
+
+/// Reads serve-sim's device list, keeping only the phones that it is streaming.
+pub fn parse_phones(base: str, body: [u8]) -> Vec<Phone> fails { std.json.Bad } {
+    let found: Vec<Phone> = []
+    let devices = std.json.Cursor.new(body).field("devices")?
+    while devices.next_elem()? is .Some(d) {
+        let helper = d.field("helper")?
+        if helper.kind()? is .Null { continue }
+        found.push(Phone {
+            name: d.field("name")?.as_str()?,
+            screen_url: "$base${path_of(helper.field("streamUrl")?.as_str()?)}",
+            input_url: "${base.replace("http://", "ws://")}${path_of(helper.field("wsUrl")?.as_str()?)}",
+        })
+    }
+    found
+}
+
+/// The path of a URL. serve-sim names its own host, which may not be how this machine reaches it.
+priv fn path_of(url: str) -> str {
+    let after = (url.find("://") ?? 0) + 3
+    if after > url.len() { return url.clone() }
+    let slash = url.find_from("/", after) ?? url.len()
+    url[slash..].clone()
+}
+
+/// The JPEG decoder's scale, in eighths, that gives at least `want` rows of `full`.
+pub fn scale_for(full: u64, want: u64) -> u32 {
+    if full * 1 >= want * 8 { return 1 }
+    if full * 2 >= want * 8 { return 2 }
+    if full * 4 >= want * 8 { return 4 }
+    8
+}
+
+priv fn decode(jpeg: [u8], want_h: u64, inline: bool) -> Option<(Frame, (u64, u64))> {
+    let caps = image.Caps {}
+    let .Some(head) = image.probe(jpeg, caps) else { return .None }
+    let full = (head.w.to_u64(), head.h.to_u64())
+    let .Some(img) = (try image.jpeg_decode(jpeg, caps, scale_for(full.1, want_h))).ok() else { return .None }
+    let packed = if inline { coven.kitty.pack(img.pixels) } else { "" }
+    .Some((Frame { w: img.w, h: img.h, pixels: img.pixels, packed }, full))
+}
+
+/// Keeps `slots[i]` filled with the phone's newest picture until cancelled.
+pub fn watch(phone: Phone, i: u64, slots: view Mutex<Vec<Slot>>, inline: bool, waker: terminal.Waker, token: std.tasks.CancelToken)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, terminal.TermWakeSys } {
+    while !token.is_cancelled() {
+        let _: Option<()> = try stream_once(phone, i, slots, inline, waker)
+        slots.with { mut all => all[i].screen_up = false }
+        let _ = waker.wake()
+        let _ = token.wait_timeout(RETRY_NS)
+    }
+}
+
+priv fn stream_once(phone: Phone, i: u64, slots: view Mutex<Vec<Slot>>, inline: bool, waker: terminal.Waker)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, terminal.TermWakeSys }
+    fails { http.ClientError, coven.mjpeg.Broken } {
+    provide { http.TlsNone, http.LiteralLookup } {
+        let s = http.HttpStream.open(http.ClientRequest.get(phone.screen_url).with_timeout(http.ClientTimeout.streaming()), local_stream())?
+        defer http.HttpStream.close(move s)
+        if !s.is_ok() { return }
+        let reader = coven.mjpeg.Reader.new()
+        while s.next_chunk()? is .Some(chunk) {
+            reader.push(chunk)
+            let .Some(jpeg) = reader.newest()? else { continue }
+            let want_h = slots.with { mut all => all[i].want_h }
+            let .Some(made) = decode(jpeg, want_h, inline) else { continue }
+            let (frame, full) = made
+            slots.with { mut all =>
+                all[i].frame = .Some(frame)
+                all[i].shape = .Some(full)
+                all[i].screen_up = true
+                all[i].decoded += 1
+            }
+            let _ = waker.wake()
+        }
+    }
+}
+
+/// Sends `slots[i]`'s waiting messages to the phone until cancelled.
+pub fn steer(phone: Phone, i: u64, slots: view Mutex<Vec<Slot>>, token: std.tasks.CancelToken)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    while !token.is_cancelled() {
+        let _ = try steer_once(phone, i, slots, token)
+        // Input from before a dropped connection would arrive as a surprise, so it is thrown away.
+        slots.with { mut all =>
+            all[i].input_up = false
+            all[i].outbox.clear()
+        }
+        let _ = token.wait_timeout(RETRY_NS)
+    }
+}
+
+priv fn steer_once(phone: Phone, i: u64, slots: view Mutex<Vec<Slot>>, token: std.tasks.CancelToken)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+    fails { http.WsConnError } {
+    provide { http.LiteralLookup } {
+        let conn = http.WsConn.connect(phone.input_url, [], .None, http.WsDialConfig { allow_insecure: true, allow_private_ips: true })?
+        defer http.WsConn.abort(move conn)
+        slots.with { mut all => all[i].input_up = true }
+        while !token.is_cancelled() {
+            let waiting = slots.with { mut all => std.mem.take(mut all[i].outbox) }
+            for m in waiting { conn.send_binary(m, std.sys.Clock.now() + SEND_LIMIT_NS)? }
+            if !still_open(mut conn)? { return }
+        }
+    }
+}
+
+/// Reads what the phone sent, if anything, for one turn. False once it has closed the connection.
+priv fn still_open(mut conn: http.WsConn) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { http.WsConnError } {
+    try {
+        let ev = conn.next_event(std.sys.Clock.now() + INPUT_TURN_NS)?
+        ev.is_some() && !(ev is .Some(.Closed(_)))
+    } catch {
+        // Nothing to read within the turn is the usual case.
+        http.WsConnError.Transport(.Timeout) => true,
+        _ => ?,
+    }
+}

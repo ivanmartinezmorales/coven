@@ -1,0 +1,96 @@
+/// The messages serve-sim's input socket takes: one tag byte, then JSON.
+namespace coven.wire
+
+priv const TAG_TOUCH: u8 = 0x03
+priv const TAG_BUTTON: u8 = 0x04
+priv const TAG_KEY: u8 = 0x06
+priv const TAG_SCROLL: u8 = 0x0b
+
+/// USB HID usage codes for the modifier keys.
+priv const HID_CTRL: u32 = 224
+priv const HID_SHIFT: u32 = 225
+priv const HID_ALT: u32 = 226
+priv const HID_COMMAND: u32 = 227
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Phase { Begin, Move, End }
+
+priv fn message(tag: u8, json: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(json.len() + 1)
+    out.push_byte(tag)
+    out.push_str(json)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn touch(phase: Phase, at: coven.layout.Point) -> Vec<u8> {
+    let kind = match phase { .Begin => "begin", .Move => "move", .End => "end" }
+    message(TAG_TOUCH, "{\"type\":\"$kind\",\"x\":${at.x},\"y\":${at.y}}")
+}
+
+/// Scrolls by a fraction of the screen; positive `dy` shows what is further down.
+pub fn scroll(dx: f64, dy: f64, at: coven.layout.Point) -> Vec<u8> {
+    message(TAG_SCROLL, "{\"dx\":$dx,\"dy\":$dy,\"x\":${at.x},\"y\":${at.y}}")
+}
+
+pub fn home() -> Vec<u8> { message(TAG_BUTTON, "{\"button\":\"home\"}") }
+
+priv fn key(down: bool, usage: u32) -> Vec<u8> {
+    let kind = if down { "down" } else { "up" }
+    message(TAG_KEY, "{\"type\":\"$kind\",\"usage\":$usage}")
+}
+
+/// A whole key press, with its modifiers held around it. Empty when a US keyboard has no such key.
+/// Sent in one go because many terminals never report a key being released.
+pub fn press(code: u32, mods: u8) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let .Some(found) = usage_of(code) else { return out }
+    let (usage, shifted) = found
+    let held: Vec<u32> = []
+    if (mods & terminal.MOD_CTRL) != 0 { held.push(HID_CTRL) }
+    if shifted || (mods & terminal.MOD_SHIFT) != 0 { held.push(HID_SHIFT) }
+    if (mods & terminal.MOD_ALT) != 0 { held.push(HID_ALT) }
+    if (mods & terminal.MOD_SUPER) != 0 { held.push(HID_COMMAND) }
+    for m in held { out.push(key(true, m)) }
+    out.push(key(true, usage))
+    out.push(key(false, usage))
+    for m in held { out.push(key(false, m)) }
+    out
+}
+
+/// Characters by HID usage from 45 on, unshifted then shifted. A space marks a code left out.
+priv const PLAIN: str = "-=[]\\ ;'`,./"
+priv const SHIFTED: str = "_+{}| :\"~<>?"
+priv const DIGITS_SHIFTED: str = "!@#$$%^&*()"
+
+/// The HID usage of a key and whether typing it needs shift.
+priv fn usage_of(code: u32) -> Option<(u32, bool)> {
+    if code >= 'a' && code <= 'z' { return .Some((code - 'a' + 4, false)) }
+    if code >= 'A' && code <= 'Z' { return .Some((code - 'A' + 4, true)) }
+    if code >= '1' && code <= '9' { return .Some((code - '1' + 30, false)) }
+    if code == '0' { return .Some((39, false)) }
+    if code == ' ' { return .Some((44, false)) }
+    if code == terminal.KEY_ENTER { return .Some((40, false)) }
+    if code == terminal.KEY_ESCAPE { return .Some((41, false)) }
+    if code == terminal.KEY_BACKSPACE { return .Some((42, false)) }
+    if code == terminal.KEY_TAB { return .Some((43, false)) }
+    if code == terminal.KEY_HOME { return .Some((74, false)) }
+    if code == terminal.KEY_PAGE_UP { return .Some((75, false)) }
+    if code == terminal.KEY_DELETE { return .Some((76, false)) }
+    if code == terminal.KEY_END { return .Some((77, false)) }
+    if code == terminal.KEY_PAGE_DOWN { return .Some((78, false)) }
+    if code == terminal.KEY_RIGHT { return .Some((79, false)) }
+    if code == terminal.KEY_LEFT { return .Some((80, false)) }
+    if code == terminal.KEY_DOWN { return .Some((81, false)) }
+    if code == terminal.KEY_UP { return .Some((82, false)) }
+    if place_in(DIGITS_SHIFTED, code) is .Some(i) { return .Some((30 + i, true)) }
+    if place_in(PLAIN, code) is .Some(i) { return .Some((45 + i, false)) }
+    if place_in(SHIFTED, code) is .Some(i) { return .Some((45 + i, true)) }
+    .None
+}
+
+priv fn place_in(keys: str, code: u32) -> Option<u32> {
+    for i in 0..keys.len() {
+        if keys.byte(i).to_u32() == code { return .Some(i.to_u32()) }
+    }
+    .None
+}

@@ -1,0 +1,55 @@
+namespace coven.view
+
+priv fn sample() -> State {
+    let shape: (u64, u64) = (1000, 1000)
+    State {
+        tiles: [coven.layout.Tile { col: 0, row: 1, cols: 10, rows: 10 }, coven.layout.Tile { col: 12, row: 1, cols: 10, rows: 10 }],
+        space: coven.layout.Space { cols: 24, rows: 12, cell_w: 8, cell_h: 16 },
+        shapes: [shape, shape],
+        panes: [blank(), blank()],
+        focus: 0, everyone: false, held: .None, quit: false, seq: 0,
+    }
+}
+
+priv fn blank() -> Pane { Pane { shown: .None, stale: false, sent_at: 0, file: "", drawn: 0, rate: 0, drawn_before: 0 } }
+
+/// Runs `events` on two connected phones and returns how many messages each was sent.
+priv fn after(mut s: State, events: Vec<terminal.Event>) -> (u64, u64) {
+    let ready: Vec<coven.feed.Slot> = [coven.feed.Slot.new(), coven.feed.Slot.new()]
+    ready[0].input_up = true
+    ready[1].input_up = true
+    let slots = Mutex.new(move ready)
+    for ev in events { act(mut s, slots, ev) }
+    let done = Mutex.into_inner(move slots)
+    (done[0].outbox.len(), done[1].outbox.len())
+}
+
+priv fn typed(code: u32, mods: u8, kind: u8) -> terminal.Event { terminal.Event.Key { code, mods, kind, key: std.text.ascii_lower(code.to_u8()).to_u32() } }
+
+test "a capital typed without a reported shift still holds shift on the phone" {
+    let s = sample()
+    assert after(mut s, [typed('H', 0, terminal.KEY_PRESS), typed('H', 0, terminal.KEY_RELEASE)]) == (4, 0)
+}
+
+test "a click moves the focus, and its drag stays with that phone" {
+    let s = sample()
+    let events: Vec<terminal.Event> = [
+        .Mouse { kind: terminal.MOUSE_PRESS, button: 0, col: 15, row: 5, mods: 0 },
+        .Mouse { kind: terminal.MOUSE_DRAG, button: 0, col: 3, row: 5, mods: 0 },
+        .Mouse { kind: terminal.MOUSE_RELEASE, button: 0, col: 3, row: 5, mods: 0 },
+    ]
+    assert after(mut s, events) == (0, 3)
+    assert s.focus == 1 && s.held is .None
+}
+
+test "all-phones mode sends to every phone until it is turned off" {
+    let s = sample()
+    let on = typed('b', terminal.MOD_CTRL, terminal.KEY_PRESS)
+    assert after(mut s, [on, typed('a', 0, terminal.KEY_PRESS), on, typed('a', 0, terminal.KEY_PRESS)]) == (4, 2)
+}
+
+test "ctrl+q quits and sends nothing" {
+    let s = sample()
+    assert after(mut s, [typed('q', terminal.MOD_CTRL, terminal.KEY_PRESS)]) == (0, 0)
+    assert s.quit
+}

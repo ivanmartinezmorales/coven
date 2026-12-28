@@ -1,0 +1,176 @@
+/// A stand-in for serve-sim with drawn phones, for trying and testing coven without Xcode.
+namespace coven.demo
+
+priv const W: u32 = 402
+priv const H: u32 = 874
+priv const FRAME_MS: i64 = 33
+priv const DOTS_KEPT: u64 = 24
+priv const DOT_RADIUS: i64 = 22
+priv const MAX_HEAD: u64 = 16_384
+priv const MAX_MESSAGE: u64 = 65_536
+
+/// What has happened to one drawn phone.
+pub struct Fake {
+    /// Every input message received, tag byte included.
+    pub inputs: Vec<Vec<u8>>
+    /// Where it was touched, newest last, as fractions of the screen.
+    pub dots: Vec<coven.layout.Point>
+    pub keys: u64
+}
+
+pub fn Fake.new() -> Fake { Fake { inputs: [], dots: [], keys: 0 } }
+
+/// Answers like serve-sim on `listener`, one drawn phone per entry in `fakes`, until cancelled.
+/// Each phone needs two long connections, so `phones` sets how many can be answered at once.
+pub fn serve(listener: std.os.Fd, phones: u64, fakes: view Mutex<Vec<Fake>>, token: std.tasks.CancelToken)
+    needs { std.sys.Net, std.tasks.Tasks } {
+    std.tasks.parallel_for(phones * 2 + 2) { _ =>
+        while !token.is_cancelled() {
+            let _ = try answer(listener, phones, fakes, token)
+        }
+    }
+}
+
+priv fn answer(listener: std.os.Fd, phones: u64, fakes: view Mutex<Vec<Fake>>, token: std.tasks.CancelToken)
+    needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    let client = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move client)
+    let rx = std.bytes.Bytes.new()
+    while std.bytes.find(rx.view_of(), 0, rx.len(), b"\r\n\r\n") >= rx.len() {
+        if rx.len() > MAX_HEAD || std.sys.Net.recv_upto(client, mut rx, 4096)? == 0 { return }
+    }
+    let end = std.bytes.find(rx.view_of(), 0, rx.len(), b"\r\n\r\n")
+    let head = std.bytes.to_str(rx.view_of()[0..end]) ?? ""
+    rx.consume(end + 4)
+    let words = head.split(" ")
+    if words.len() < 2 { return }
+    let parts = words[1].split("/")
+    if words[1] == "/grid/api" {
+        let body = device_list(phones)
+        return std.sys.Net.send(client, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"))?
+    }
+    let i = if parts.len() == 4 { std.num.parse_u64(parts[2]) ?? phones } else { phones }
+    if i >= phones { return std.sys.Net.send(client, b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")? }
+    if parts[3] == "stream.mjpeg" { return stream(client, i, fakes, token)? }
+    if parts[3] == "ws" { return listen(client, i, fakes, head, move rx)? }
+}
+
+priv fn device_list(phones: u64) -> str {
+    let out = "{\"devices\":["
+    for i in 0..phones {
+        if i > 0 { out.push(",") }
+        out.push("{\"device\":\"$i\",\"name\":\"Drawn phone ${i + 1}\",\"state\":\"Booted\",\"helper\":{\"streamUrl\":\"http://localhost:1/helper/$i/stream.mjpeg\",\"wsUrl\":\"ws://localhost:1/helper/$i/ws\"}}")
+    }
+    // serve-sim also lists phones that it isn't streaming.
+    if phones > 0 { out.push(",") }
+    out.push("{\"device\":\"off\",\"name\":\"Switched off\",\"state\":\"Shutdown\",\"helper\":null}]}")
+    out
+}
+
+/// Sends a new picture about 30 times a second, chunked the way Node sends serve-sim's.
+priv fn stream(client: std.os.Fd, i: u64, fakes: view Mutex<Vec<Fake>>, token: std.tasks.CancelToken)
+    needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Net.send(client, b"HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\nTransfer-Encoding: chunked\r\n\r\n")?
+    let tick: u64 = 0
+    while !token.is_cancelled() {
+        let picture = fakes.with { mut all => draw(all[i], i, tick) }
+        let .Ok(jpeg) = try image.jpeg_encode(picture, 80) else { return }
+        let part = std.bytes.Bytes.with_capacity(jpeg.len() + 128)
+        part.push_str("--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ${jpeg.len()}\r\n\r\n")
+        part.push_bytes(jpeg)
+        part.push_str("\r\n")
+        let chunk = std.bytes.Bytes.with_capacity(part.len() + 32)
+        chunk.push_str("${hex(part.len())}\r\n")
+        chunk.push_bytes(part.view_of())
+        chunk.push_str("\r\n")
+        std.sys.Net.send(client, chunk.view_of())?
+        tick += 1
+        let _ = try std.tasks.sleep(std.time.millis(FRAME_MS))
+    }
+}
+
+priv fn hex(n: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    let shift: u64 = 32
+    while shift > 0 {
+        shift -= 4
+        let d = (n >> shift) & 15
+        if d > 0 || !out.is_empty() || shift == 0 { out.push(digits[d..d + 1]) }
+    }
+    out
+}
+
+priv fn listen(client: std.os.Fd, i: u64, fakes: view Mutex<Vec<Fake>>, head: str, move rx: std.bytes.Bytes)
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    let key = ""
+    for line in head.split("\r\n") {
+        let at = line.find(":") ?? 0
+        if std.text.eq_ignore_ascii_case(line[0..at], "sec-websocket-key") { key = line[at + 1..].trim().clone() }
+    }
+    std.sys.Net.send(client, std.bytes.of_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${http.websocket_accept_key(key)}\r\n\r\n"))?
+    let config = "{\"width\":$W,\"height\":$H,\"orientation\":\"portrait\"}"
+    std.sys.Net.send(client, http.ws_encode_frame(true, 2, std.bytes.of_str("\u{02}$config"), .None).view_of())?
+    loop {
+        match http.ws_decode_frame(rx.view_of(), MAX_MESSAGE) {
+            .Incomplete => { if std.sys.Net.recv_upto(client, mut rx, 4096)? == 0 { return } },
+            .Frame { frame, consumed } => {
+                rx.consume(consumed)
+                if frame.opcode == 8 { return }
+                if frame.opcode == 2 { fakes.with { mut all => all[i].take(frame.payload) } }
+            },
+            _ => { return },
+        }
+    }
+}
+
+/// Acts on one input message the way a phone would.
+priv fn Fake.take(mut f: Fake, message: Vec<u8>) {
+    f.inputs.push(message.clone())
+    if message.is_empty() { return }
+    let body = std.json.Cursor.new(message.view_of()[1..])
+    if message[0] == 3 {
+        let at = try { coven.layout.Point { x: body.field("x")?.as_f64()?, y: body.field("y")?.as_f64()? } }
+        if at is .Ok(p) {
+            f.dots.push(p)
+            if f.dots.len() > DOTS_KEPT { let _ = try f.dots.remove(0) }
+        }
+    }
+    if message[0] == 4 { f.dots.clear() }
+    if message[0] == 6 { f.keys += 1 }
+}
+
+/// A background that changes with typing, a bar that keeps moving, and a dot for each touch.
+priv fn draw(f: Fake, i: u64, tick: u64) -> image.Image {
+    let hues: [(u8, u8, u8); 6] = [(38, 70, 120), (110, 45, 85), (35, 100, 80), (120, 80, 30), (80, 60, 130), (90, 90, 90)]
+    let (r, g, b) = hues[(i + f.keys / 2) % 6]
+    let pixels: Vec<u8> = Vec.with_capacity(W.to_u64() * H.to_u64() * 4)
+    let bar = (tick * 6 % H.to_u64()).to_u32()
+    for y in 0..H {
+        let lit = y >= bar && y < bar + 12
+        let shade = (y * 60 / H).to_u8()
+        for _ in 0..W {
+            pixels.push(if lit { 235 } else { r + shade })
+            pixels.push(if lit { 235 } else { g + shade })
+            pixels.push(if lit { 235 } else { b + shade })
+            pixels.push(255)
+        }
+    }
+    let img = image.Image { w: W, h: H, pixels }
+    for p in f.dots { dot(mut img, (p.x * W.to_f64()).to_i64(), (p.y * H.to_f64()).to_i64()) }
+    img
+}
+
+priv fn dot(mut img: image.Image, cx: i64, cy: i64) {
+    for dy in -DOT_RADIUS..=DOT_RADIUS {
+        for dx in -DOT_RADIUS..=DOT_RADIUS {
+            let x = cx + dx
+            let y = cy + dy
+            if dx * dx + dy * dy > DOT_RADIUS * DOT_RADIUS || x < 0 || y < 0 || x >= W.to_i64() || y >= H.to_i64() { continue }
+            let at = (y.to_u64() * W.to_u64() + x.to_u64()) * 4
+            img.pixels[at] = 255
+            img.pixels[at + 1] = 210
+            img.pixels[at + 2] = 60
+        }
+    }
+}

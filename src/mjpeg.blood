@@ -1,0 +1,57 @@
+/// Pulls JPEG pictures out of a `multipart/x-mixed-replace` stream, however its bytes are split.
+namespace coven.mjpeg
+
+/// A part larger than this means the stream is broken.
+priv const MAX_PART: u64 = 32_000_000
+priv const MAX_HEAD: u64 = 16_384
+
+/// The stream isn't the multipart JPEG that serve-sim sends.
+@derive(Copy, std.Eq, std.Show)
+pub struct Broken {}
+
+pub struct Reader { priv rx: std.bytes.Bytes }
+
+pub fn Reader.new() -> Reader { Reader { rx: std.bytes.Bytes.new() } }
+
+pub fn Reader.push(mut r: Reader, bytes: [u8]) { r.rx.push_bytes(bytes) }
+
+/// The newest complete picture received, dropping any older ones: a viewer that falls behind should
+/// show what is on the screen now.
+pub fn Reader.newest(mut r: Reader) -> Option<Vec<u8>> fails { Broken } {
+    let found: Option<(u64, u64)> = .None
+    let at: u64 = 0
+    while next_part(r.rx.view_of(), at)? is .Some(part) {
+        found = .Some(part)
+        at = part.1
+    }
+    let .Some(span) = found else { return .None }
+    let (from, to) = span
+    let picture: Vec<u8> = r.rx.view_of()[from..to].to_vec()
+    r.rx.consume(to)
+    .Some(picture)
+}
+
+/// Where the first whole part at or after `at` has its body, or `None` until it all arrives.
+priv fn next_part(rx: [u8], at: u64) -> Option<(u64, u64)> fails { Broken } {
+    let end = std.bytes.find(rx, at, rx.len(), b"\r\n\r\n")
+    if end >= rx.len() {
+        if rx.len() - at > MAX_HEAD { fail Broken {} }
+        return .None
+    }
+    let len = content_length(rx[at..end])?
+    let from = end + 4
+    if rx.len() < from + len { return .None }
+    .Some((from, from + len))
+}
+
+priv fn content_length(head: [u8]) -> u64 fails { Broken } {
+    let text = std.bytes.to_str(head) ?? ""
+    for line in text.split("\r\n") {
+        let parts = line.split(":")
+        if parts.len() == 2 && std.text.eq_ignore_ascii_case(parts[0].trim(), "content-length") {
+            let len = std.num.parse_u64(parts[1].trim()) ?? 0
+            if len > 0 && len <= MAX_PART { return len }
+        }
+    }
+    fail Broken {}
+}

@@ -1,0 +1,75 @@
+namespace coven.feed
+
+priv const LIST: str = """
+{"devices":[
+{"device":"A","name":"iPhone 17","state":"Booted","chrome":null,"helper":{"port":3100,"url":"http://localhost:3200","streamUrl":"http://localhost:3200/helper/A/stream.mjpeg","wsUrl":"ws://localhost:3200/helper/A/ws"}},
+{"device":"B","name":"iPad","state":"Shutdown","helper":null}],"total":2}
+"""
+
+test "only streaming phones are listed, reached through the address given" {
+    let got = parse_phones("http://127.0.0.1:9", std.bytes.of_str(LIST))?
+    assert got.len() == 1
+    assert got[0].name == "iPhone 17"
+    assert got[0].screen_url == "http://127.0.0.1:9/helper/A/stream.mjpeg"
+    assert got[0].input_url == "ws://127.0.0.1:9/helper/A/ws"
+}
+
+test "a page that isn't serve-sim is refused" {
+    assert (try parse_phones("http://x", b"<html>")) is .Err(_)
+}
+
+test "decoding keeps at least the detail the tile needs" {
+    assert scale_for(2622, 650) == 2
+    assert scale_for(2622, 656) == 4
+    assert scale_for(2622, 300) == 1
+    assert scale_for(874, 2000) == 8
+}
+
+/// Waits up to five seconds for `ready`, polling because the tasks under test use real sockets.
+priv fn eventually(ready: () -> bool) -> bool needs { std.sys.Clock } {
+    for _ in 0..500 {
+        if ready() { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+test "pictures arrive from every phone and a touch reaches only its own" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.tasks.PoolTasks, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let drawn: Vec<coven.demo.Fake> = [coven.demo.Fake.new(), coven.demo.Fake.new()]
+        let empty: Vec<Slot> = [Slot.new(), Slot.new()]
+        let fakes = Mutex.new(move drawn)
+        let slots = Mutex.new(move empty)
+        let wake = terminal.WakeChannel.open()
+        let (listed, streamed, landed) = scope {
+            let token = std.tasks.scope_token()
+            let waker = wake.waker()
+            let server = fork { coven.demo.serve(listener, 2, fakes, token) }
+            let list = phones("http://127.0.0.1:$port") ?? []
+            let work = fork {
+                std.tasks.parallel_for(4) { k =>
+                    if k < 2 { watch(list[k], k, slots, false, waker, token) } else { steer(list[k - 2], k - 2, slots, token) }
+                }
+            }
+            let streamed = eventually() { slots.with { mut all => all[0].decoded > 2 && all[1].decoded > 2 && all[0].input_up && all[1].input_up } }
+            slots.with { mut all => all[1].outbox.push(coven.wire.touch(.Begin, coven.layout.Point { x: 0.25, y: 0.75 })) }
+            let landed = eventually() { fakes.with { mut all => all[1].dots.len() == 1 } }
+            token.cancel()
+            std.tasks.Task.join_ok(move work)
+            std.tasks.Task.join_ok(move server)
+            (list.len(), streamed, landed)
+        }
+        terminal.WakeChannel.close(move wake)
+        let after = Mutex.into_inner(move fakes)
+        let seen = Mutex.into_inner(move slots)
+        assert listed == 2
+        assert streamed
+        assert landed
+        assert after[0].inputs.len() == 0
+        assert after[1].dots[0].x == 0.25 && after[1].dots[0].y == 0.75
+        assert seen[0].shape == .Some((402, 874))
+    }
+}

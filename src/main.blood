@@ -1,0 +1,176 @@
+/// Live iOS simulators, side by side in one terminal pane.
+namespace coven
+
+priv const USAGE: str = """
+coven: live iOS simulators, side by side in one terminal pane
+
+  coven                 show the phones that serve-sim is streaming
+  coven --url URL       use a serve-sim other than http://127.0.0.1:3200
+  coven --demo [N]      show N drawn phones (2 by default); needs no simulator
+  coven --inline        send pictures through the terminal, for use over SSH
+  coven --stats         print how many pictures were drawn on the way out
+"""
+
+priv const DEFAULT_URL: str = "http://127.0.0.1:3200"
+priv const MAX_DEMO: u64 = 6
+
+priv struct Options {
+    url: str
+    demo: u64
+    inline: bool
+    stats: bool
+    help: bool
+}
+
+priv struct Misuse { why: str }
+
+priv fn parse(args: Vec<str>) -> Options fails { Misuse } {
+    let o = Options { url: DEFAULT_URL, demo: 0, inline: false, stats: false, help: false }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        let next: str = args.get_cloned(i + 1) ?? ""
+        i += 1
+        match a {
+            "--inline" => o.inline = true,
+            "--stats" => o.stats = true,
+            "--help" => o.help = true,
+            "-h" => o.help = true,
+            "--url" => {
+                if !next.starts_with("http://") { fail Misuse { why: "--url needs an address that starts with http://" } }
+                o.url = if next.ends_with("/") { next[0..next.len() - 1].clone() } else { next }
+                i += 1
+            },
+            "--demo" => {
+                o.demo = 2
+                if !next.is_empty() && !next.starts_with("--") {
+                    o.demo = std.num.parse_u64(next) ?? 0
+                    i += 1
+                }
+                if o.demo == 0 || o.demo > MAX_DEMO { fail Misuse { why: "--demo takes 1 to $MAX_DEMO phones" } }
+            },
+            _ => fail Misuse { why: "unknown option $a" },
+        }
+    }
+    o
+}
+
+/// The exit status is 0 after a normal quit, 1 when there is nothing to show and 2 for bad options.
+pub fn main() -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    provide {
+        std.tasks.PoolTasks, std.os.Libc, std.os.ExitCleanup,
+        terminal.HostSys, terminal.TermWakeSys, terminal.TermWakeCtlSys
+    } { start() }
+}
+
+priv fn start() -> u8
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Env, std.sys.Stdio,
+        std.sys.Process, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup,
+        terminal.HostSys, terminal.TermWakeSys, terminal.TermWakeCtlSys
+    } {
+    let options = parse(std.os.args()) catch {
+        Misuse { why } => {
+            std.sys.Stdio.eprintln("coven: $why\n\n$USAGE")
+            return 2
+        }
+    }
+    if options.help {
+        std.sys.Stdio.eprintln(USAGE)
+        return 0
+    }
+    if options.demo == 0 { return watch(options) }
+    let .Ok(listener) = try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) else {
+        std.sys.Stdio.eprintln("coven: could not start the drawn phones")
+        return 1
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) ?? 0
+    options.url = "http://127.0.0.1:$port"
+    let made: Vec<coven.demo.Fake> = []
+    for _ in 0..options.demo { made.push(coven.demo.Fake.new()) }
+    let fakes = Mutex.new(move made)
+    let status = scope {
+        let token = std.tasks.scope_token()
+        let server = fork { coven.demo.serve(listener, options.demo, fakes, token) }
+        let status = watch(options)
+        token.cancel()
+        std.tasks.Task.join_ok(move server)
+        status
+    }
+    let done = Mutex.into_inner(move fakes)
+    if options.stats {
+        for i in 0..done.len() {
+            let last = if done[i].dots.is_empty() { "none" } else {
+                let p = done[i].dots[done[i].dots.len() - 1]
+                "${p.x}, ${p.y}"
+            }
+            std.sys.Stdio.eprintln("Drawn phone ${i + 1}: received ${done[i].inputs.len()} inputs, last touch at $last")
+        }
+    }
+    status
+}
+
+/// Finds the phones, connects to them and shows them until the person quits.
+priv fn watch(options: Options) -> u8
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Env, std.sys.Stdio,
+        std.sys.Process, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup,
+        terminal.HostSys, terminal.TermWakeSys, terminal.TermWakeCtlSys
+    } {
+    let phones = coven.feed.phones(options.url) catch {
+        coven.feed.Unavailable { why } => {
+            std.sys.Stdio.eprintln("coven: $why\nStart it with: npx serve-sim\nOr try drawn phones with: coven --demo")
+            return 1
+        }
+    }
+    if phones.is_empty() {
+        std.sys.Stdio.eprintln("coven: serve-sim isn't streaming any simulators. Boot one, then run: npx serve-sim")
+        return 1
+    }
+    let n = phones.len()
+    let made: Vec<coven.feed.Slot> = []
+    for _ in 0..n { made.push(coven.feed.Slot.new()) }
+    let slots = Mutex.new(move made)
+    let settings = coven.view.Settings {
+        carrier: if options.inline { .Inline } else { .File },
+        temp_dir: std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp",
+        pid: std.sys.Process.pid(),
+    }
+    let host = terminal.Host.open()
+    if !host.is_tty() {
+        let _ = terminal.Host.close(move host)
+        let _ = Mutex.into_inner(move slots)
+        std.sys.Stdio.eprintln("coven: this needs a terminal")
+        return 1
+    }
+    let wake = terminal.WakeChannel.open()
+    let summary = scope {
+        let token = std.tasks.scope_token()
+        let waker = wake.waker()
+        let work = fork {
+            std.tasks.parallel_for(n * 2) { k =>
+                if k < n {
+                    coven.feed.watch(phones[k], k, slots, options.inline, waker, token)
+                } else {
+                    coven.feed.steer(phones[k - n], k - n, slots, token)
+                }
+            }
+        }
+        let summary = coven.view.run(phones, slots, wake, mut host, settings)
+        token.cancel()
+        std.tasks.Task.join_ok(move work)
+        summary
+    }
+    terminal.WakeChannel.close(move wake)
+    let _ = terminal.Host.close(move host)
+    let done = Mutex.into_inner(move slots)
+    if options.stats {
+        let ms = std.num.max(summary.ran_ns / 1_000_000, 1)
+        for i in 0..n {
+            std.sys.Stdio.eprintln("${phones[i].name}: decoded ${done[i].decoded}, drew ${summary.drawn[i]} in $ms ms (${summary.drawn[i] * 1000 / ms} fps)")
+        }
+    }
+    0
+}

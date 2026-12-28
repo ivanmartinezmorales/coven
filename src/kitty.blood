@@ -1,0 +1,51 @@
+/// Kitty graphics protocol: the escape sequences that draw a picture over terminal cells.
+namespace coven.kitty
+
+/// How a picture reaches the terminal.
+@derive(Copy, std.Eq, std.Show)
+pub enum Carrier {
+    /// A temporary file that the terminal reads and deletes. Fast, but only on the same machine.
+    File
+    /// Compressed inside the escape sequence. Slower, but works over SSH.
+    Inline
+}
+
+/// The protocol's limit on one escape sequence's payload.
+priv const CHUNK: u64 = 4096
+
+/// A name the protocol lets a terminal delete: it must contain `tty-graphics-protocol`.
+pub fn temp_name(pid: u32, id: u64, seq: u64) -> str { "tty-graphics-protocol-coven-$pid-$id-$seq" }
+
+/// Pixels ready for [[draw_inline]].
+pub fn pack(pixels: [u8]) -> str {
+    std.enc.base64_str(std.compress.deflate.deflate_zlib_level(pixels, 1), .Standard)
+}
+
+priv fn head(mut out: std.bytes.Bytes, id: u64, w: u32, h: u32, t: coven.layout.Tile) {
+    out.push_str("\u{1b}[${t.row + 1};${t.col + 1}H\u{1b}_Ga=T,f=32,i=$id,p=1,s=$w,v=$h,c=${t.cols},r=${t.rows},C=1")
+}
+
+/// Draws the RGBA pixels in the file at `path` over the tile.
+pub fn draw_file(mut out: std.bytes.Bytes, id: u64, w: u32, h: u32, t: coven.layout.Tile, path: str) {
+    head(mut out, id, w, h, t)
+    out.push_str(",t=t;${std.enc.base64_str(std.bytes.of_str(path), .Standard)}\u{1b}\\")
+}
+
+/// Draws pixels from [[pack]] over the tile.
+pub fn draw_inline(mut out: std.bytes.Bytes, id: u64, w: u32, h: u32, t: coven.layout.Tile, packed: str) {
+    head(mut out, id, w, h, t)
+    out.push_str(",o=z")
+    let at: u64 = 0
+    while at < packed.len() {
+        let end = std.num.min(at + CHUNK, packed.len())
+        let more: u64 = if end < packed.len() { 1 } else { 0 }
+        if at > 0 { out.push_str("\u{1b}_G") } else { out.push_str(",") }
+        out.push_str("m=$more;")
+        out.push_str(packed[at..end])
+        out.push_str("\u{1b}\\")
+        at = end
+    }
+}
+
+/// Removes every picture.
+pub fn clear(mut out: std.bytes.Bytes) { out.push_str("\u{1b}_Ga=d,d=A,q=2\u{1b}\\") }

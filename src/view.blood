@@ -1,0 +1,288 @@
+/// The interface: draws every phone and turns the mouse and keyboard into phone input.
+namespace coven.view
+
+priv const TURN_NS: u64 = 250_000_000
+/// How long to wait for the terminal to say a picture is drawn before sending the next anyway.
+priv const DRAW_LIMIT_NS: u64 = 1_000_000_000
+priv const SECOND_NS: u64 = 1_000_000_000
+priv const READ_BYTES: u64 = 65_536
+/// One wheel step, as a fraction of the phone's screen.
+priv const WHEEL_STEP: f64 = 0.04
+/// The shape to leave room for until a phone's first picture arrives.
+priv const USUAL_SHAPE: (u64, u64) = (1206, 2622)
+
+priv const HINTS: str = " click, drag, scroll or type   ^N next   ^O home   ^B all phones   ^Q quit"
+priv const HINTS_ALL: str = " ALL PHONES get every touch and key   ^B back to one   ^O home   ^Q quit"
+
+pub struct Settings {
+    pub carrier: coven.kitty.Carrier
+    pub temp_dir: str
+    pub pid: u32
+}
+
+/// What one phone's tile is showing.
+priv struct Pane {
+    shown: Option<coven.feed.Frame>
+    /// The picture in `shown` isn't on the terminal yet.
+    stale: bool
+    /// When the terminal was sent a picture that it hasn't confirmed, or 0.
+    sent_at: u64
+    file: str
+    drawn: u64
+    rate: u64
+    drawn_before: u64
+}
+
+priv struct State {
+    tiles: Vec<coven.layout.Tile>
+    space: coven.layout.Space
+    shapes: Vec<(u64, u64)>
+    panes: Vec<Pane>
+    focus: u64
+    everyone: bool
+    /// The phone whose touch is still down. It keeps the drag even when the mouse leaves it.
+    held: Option<u64>
+    quit: bool
+    seq: u64
+}
+
+/// Pictures drawn per phone, and how long the interface ran.
+pub struct Summary {
+    pub drawn: Vec<u64>
+    pub ran_ns: u64
+}
+
+/// Runs until the person quits or the terminal goes away.
+pub fn run(phones: Vec<coven.feed.Phone>, slots: view Mutex<Vec<coven.feed.Slot>>, wake: terminal.WakeChannel, mut host: terminal.Host, settings: Settings) -> Summary
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+    let size = host.size()
+    let screen = terminal.Screen.from_caps(terminal.caps_from_env(), .Dark, size.ws_col, size.ws_row)
+    let s = State {
+        tiles: [], space: space_of(size), shapes: Vec.filled<(u64, u64)>(phones.len(), USUAL_SHAPE), panes: [],
+        focus: 0, everyone: false, held: .None, quit: false, seq: 0,
+    }
+    for _ in 0..phones.len() {
+        s.panes.push(Pane { shown: .None, stale: false, sent_at: 0, file: "", drawn: 0, rate: 0, drawn_before: 0 })
+    }
+    arrange(mut s, slots)
+    let input = Vec.filled<u8>(READ_BYTES, 0)
+    let started = std.perf.now_ns()
+    let counted = started
+    let rev: u64 = 0
+    while !s.quit {
+        let now = std.perf.now_ns()
+        let due = screen.wait_deadline(now + TURN_NS)
+        let ready = wake.wait_host(mut host, -1, std.num.max(due, now + 1).to_i64() - now.to_i64())
+        if ready < 0 { break }
+        let got: i64 = 0
+        if (ready & terminal.WAIT_INPUT) != 0 {
+            got = host.read(std.perf.now_ns() + 1, mut input.slice_mut(0, READ_BYTES))
+            if got < 0 { break }
+            screen.keys_from_host(host)
+        }
+        loop {
+            let ev = screen.read_event(input.view_of()[0..got.to_u64()])
+            if ev is .None { break }
+            if ev is .Unknown { span } { confirm(mut s, screen.rx.view_of(), span) }
+            if ev is .Paste { span } { paste(s, slots, screen.rx.view_of(), span) }
+            act(mut s, slots, ev)
+        }
+        let size_now = space_of(host.size())
+        let out = std.bytes.Bytes.new()
+        if size_now != s.space || learn_shapes(mut s, slots) {
+            s.space = size_now
+            screen.fit(size_now.cols.to_u16(), size_now.rows.to_u16())
+            arrange(mut s, slots)
+            coven.kitty.clear(mut out)
+        }
+        let at = std.perf.now_ns()
+        if at - counted >= SECOND_NS {
+            for p in mut s.panes {
+                p.rate = (p.drawn - p.drawn_before) * SECOND_NS / (at - counted)
+                p.drawn_before = p.drawn
+            }
+            counted = at
+        }
+        label(mut screen.grid, s, phones, slots)
+        rev += 1
+        let bytes = screen.present(rev)
+        if !host.show(mut screen, bytes) { break }
+        draw(mut s, mut out, slots, settings, at)
+        // The screen's encoder counts on the cursor staying where it left it.
+        if out.len() > 0 && !host.write(std.bytes.of_str("\u{1b}7${out.to_str() ?? ""}\u{1b}8")) { break }
+    }
+    let out = std.bytes.Bytes.new()
+    coven.kitty.clear(mut out)
+    let _ = host.write(out.view_of())
+    // The terminal deletes each file it reads, so only unread ones are left.
+    for p in s.panes { if !p.file.is_empty() { let _ = try std.sys.Fs.remove(p.file) } }
+    Summary { drawn: [p.drawn for p in s.panes], ran_ns: std.perf.now_ns() - started }
+}
+
+priv fn space_of(size: terminal.Winsize) -> coven.layout.Space {
+    let cols = size.ws_col.to_u64()
+    let rows = size.ws_row.to_u64()
+    // Terminals that don't know their pixel size say 0.
+    let known = cols > 0 && rows > 0 && size.ws_xpixel > 0 && size.ws_ypixel > 0
+    coven.layout.Space {
+        cols, rows,
+        cell_w: if known { size.ws_xpixel.to_u64() / cols } else { 8 },
+        cell_h: if known { size.ws_ypixel.to_u64() / rows } else { 16 },
+    }
+}
+
+/// Places every phone and tells the decoders how much detail the new sizes need.
+priv fn arrange(mut s: State, slots: view Mutex<Vec<coven.feed.Slot>>) {
+    s.tiles = coven.layout.arrange(s.space, s.shapes)
+    for p in mut s.panes {
+        p.stale = p.shown.is_some()
+        p.sent_at = 0
+    }
+    // Small cells mean the terminal counts points, with two real pixels each way on a sharp display.
+    let density: u64 = if s.space.cell_h <= 24 { 2 } else { 1 }
+    slots.with { mut all =>
+        for i in 0..s.tiles.len() { all[i].want_h = s.tiles[i].rows * s.space.cell_h * density }
+    }
+}
+
+/// Takes new screen sizes from the decoders. True when a phone turned or was first seen.
+priv fn learn_shapes(mut s: State, slots: view Mutex<Vec<coven.feed.Slot>>) -> bool {
+    let changed = false
+    slots.with { mut all =>
+        for i in 0..all.len() {
+            if all[i].shape is .Some(shape) && shape != s.shapes[i] {
+                s.shapes[i] = shape
+                changed = true
+            }
+        }
+    }
+    changed
+}
+
+/// Notes that the terminal finished with a picture, so the phone's next one can go.
+priv fn confirm(mut s: State, rx: [u8], span: std.bytes.Span) {
+    let from = span.off.to_u64()
+    let .Some(reply) = terminal.parse_kitty_apc_reply(rx[from..from + span.len.to_u64()]) else { return }
+    let id = reply.image_id.to_u64()
+    if id >= 1 && id <= s.panes.len() { s.panes[id - 1].sent_at = 0 }
+}
+
+/// Queues messages for the phone at `to`, or for every phone.
+priv fn send(s: State, slots: view Mutex<Vec<coven.feed.Slot>>, to: u64, messages: Vec<Vec<u8>>) {
+    slots.with { mut all =>
+        for i in 0..all.len() {
+            if (i == to || s.everyone) && all[i].input_up {
+                for m in messages { all[i].outbox.push(m.clone()) }
+            }
+        }
+    }
+}
+
+priv fn paste(s: State, slots: view Mutex<Vec<coven.feed.Slot>>, rx: [u8], span: std.bytes.Span) {
+    let from = span.off.to_u64()
+    let text = std.bytes.to_str(rx[from..from + span.len.to_u64()]) ?? ""
+    for c in text.chars() {
+        let code: u32 = c
+        if code == '\n' || code == '\r' { code = terminal.KEY_ENTER }
+        send(s, slots, s.focus, coven.wire.press(code, 0))
+    }
+}
+
+priv fn act(mut s: State, slots: view Mutex<Vec<coven.feed.Slot>>, ev: terminal.Event) {
+    match ev {
+        .Key { code, mods, kind, key, .. } => {
+            if kind == terminal.KEY_RELEASE { return }
+            let plain = if key != 0 { key } else { code }
+            if mods == terminal.MOD_CTRL {
+                if plain == 'q' || plain == 'c' { s.quit = true; return }
+                if plain == 'n' { s.focus = (s.focus + 1) % s.panes.len(); return }
+                if plain == 'o' { return send(s, slots, s.focus, [coven.wire.home()]) }
+                if plain == 'b' { s.everyone = !s.everyone; return }
+            }
+            // `code` is the character typed, so capitals and symbols come out as they do here.
+            send(s, slots, s.focus, coven.wire.press(code, mods))
+        },
+        .Mouse { kind, button, col, row, sub_x, sub_y, .. } => mouse(mut s, slots, kind, button, col.to_u64(), row.to_u64(), sub_x, sub_y),
+        _ => {},
+    }
+}
+
+priv fn mouse(mut s: State, slots: view Mutex<Vec<coven.feed.Slot>>, kind: u8, button: u8, col: u64, row: u64, sub_x: u8, sub_y: u8) {
+    if s.held is .Some(i) {
+        if i >= s.tiles.len() { s.held = .None; return }
+        let at = coven.layout.locate(s.tiles[i], col, row, sub_x, sub_y)
+        if kind == terminal.MOUSE_DRAG { send(s, slots, i, [coven.wire.touch(.Move, at)]) }
+        if kind == terminal.MOUSE_RELEASE {
+            send(s, slots, i, [coven.wire.touch(.End, at)])
+            s.held = .None
+        }
+        return
+    }
+    let .Some(i) = coven.layout.hit(s.tiles, col, row) else { return }
+    let at = coven.layout.locate(s.tiles[i], col, row, sub_x, sub_y)
+    if kind == terminal.MOUSE_PRESS && button == 0 {
+        s.focus = i
+        s.held = .Some(i)
+        send(s, slots, i, [coven.wire.touch(.Begin, at)])
+    }
+    if kind == terminal.MOUSE_SCROLL_UP { send(s, slots, i, [coven.wire.scroll(0.0, -WHEEL_STEP, at)]) }
+    if kind == terminal.MOUSE_SCROLL_DOWN { send(s, slots, i, [coven.wire.scroll(0.0, WHEEL_STEP, at)]) }
+    if kind == terminal.MOUSE_SCROLL_LEFT { send(s, slots, i, [coven.wire.scroll(-WHEEL_STEP, 0.0, at)]) }
+    if kind == terminal.MOUSE_SCROLL_RIGHT { send(s, slots, i, [coven.wire.scroll(WHEEL_STEP, 0.0, at)]) }
+}
+
+/// Writes the names above the phones and the hints below them.
+priv fn label(mut g: terminal.Grid, s: State, phones: Vec<coven.feed.Phone>, slots: view Mutex<Vec<coven.feed.Slot>>) {
+    let quiet = terminal.style_fg(terminal.ansi(terminal.ANSI_BRIGHT_BLACK))
+    let loud = terminal.style_full(terminal.ansi(terminal.ANSI_BLACK), terminal.ansi(terminal.ANSI_YELLOW), terminal.ATTR_BOLD)
+    terminal.clear_rect(mut g, terminal.rect(0, 0, s.space.cols, s.space.rows), terminal.default_style())
+    if s.tiles.is_empty() {
+        let _ = terminal.put_str_clipped(mut g, 0, 0, s.space.cols, "Make this pane larger to see the phones.", quiet)
+        return
+    }
+    let up = slots.with { mut all => [(p.screen_up, p.input_up) for p in all] }
+    for i in 0..s.tiles.len() {
+        let t = s.tiles[i]
+        let (screen_up, input_up) = up[i]
+        let state = if !screen_up { "connecting" } else if !input_up { "view only" } else { "${s.panes[i].rate} fps" }
+        let style = if i == s.focus || s.everyone { loud } else { quiet }
+        let title = " ${phones[i].name}  $state "
+        let wide = std.num.min(title.len(), t.title_cols)
+        let _ = terminal.put_str_clipped(mut g, t.title_col + (t.title_cols - wide) / 2, t.row - 1, wide, title, style)
+    }
+    if s.space.rows > 0 {
+        let _ = terminal.put_str_clipped(mut g, 0, s.space.rows - 1, s.space.cols, if s.everyone { HINTS_ALL } else { HINTS }, if s.everyone { loud } else { quiet })
+    }
+}
+
+/// Sends each phone's newest picture, but never a second one before the terminal took the first.
+priv fn draw(mut s: State, mut out: std.bytes.Bytes, slots: view Mutex<Vec<coven.feed.Slot>>, settings: Settings, now: u64) needs { std.sys.Fs } {
+    for i in 0..s.tiles.len() {
+        if s.panes[i].sent_at != 0 && now - s.panes[i].sent_at < DRAW_LIMIT_NS { continue }
+        let fresh = slots.with { mut all => std.mem.take(mut all[i].frame) }
+        if fresh.is_some() {
+            s.panes[i].shown = fresh
+            s.panes[i].stale = true
+        }
+        if !s.panes[i].stale { continue }
+        s.seq += 1
+        let path = std.path.join(settings.temp_dir, coven.kitty.temp_name(settings.pid, i, s.seq))
+        if !put(mut out, s.panes[i].shown, i + 1, s.tiles[i], settings.carrier, path) { continue }
+        s.panes[i].file = path
+        s.panes[i].stale = false
+        s.panes[i].sent_at = now
+        s.panes[i].drawn += 1
+    }
+}
+
+/// Adds one picture to `out`. False when there is none or its file couldn't be written.
+priv fn put(mut out: std.bytes.Bytes, shown: Option<coven.feed.Frame>, id: u64, t: coven.layout.Tile, carrier: coven.kitty.Carrier, path: str) -> bool needs { std.sys.Fs } {
+    let .Some(f) = shown else { return false }
+    if carrier is .Inline {
+        coven.kitty.draw_inline(mut out, id, f.w, f.h, t, f.packed)
+        return true
+    }
+    if (try std.sys.Fs.write(path, f.pixels)) is .Err(_) { return false }
+    coven.kitty.draw_file(mut out, id, f.w, f.h, t, path)
+    true
+}

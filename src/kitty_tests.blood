@@ -1,0 +1,32 @@
+namespace coven.kitty
+
+priv const TILE: coven.layout.Tile = coven.layout.Tile { col: 4, row: 1, cols: 20, rows: 22 }
+
+test "a file picture names its place, size and path" {
+    let out = std.bytes.Bytes.new()
+    draw_file(mut out, 2, 300, 650, TILE, "/tmp/x")
+    assert out.to_str()? == "\u{1b}[2;5H\u{1b}_Ga=T,f=32,i=2,p=1,s=300,v=650,c=20,r=22,C=1,t=t;L3RtcC94\u{1b}\\"
+}
+
+test "an inline picture survives chunking" {
+    let pixels: Vec<u8> = []
+    let seed: u32 = 7
+    for _ in 0..40_000 {
+        seed = (seed * 1103 + 12345) % 65_521
+        pixels.push((seed % 256).to_u8())
+    }
+    let out = std.bytes.Bytes.new()
+    draw_inline(mut out, 1, 100, 100, TILE, pack(pixels))
+    let joined = ""
+    let chunks = out.to_str()?.split("\u{1b}\\")
+    for i in 0..chunks.len() - 1 {
+        let halves = chunks[i].split(";")
+        let body = halves[halves.len() - 1]
+        assert body.len() <= 4096
+        assert halves[halves.len() - 2].ends_with(if i + 2 == chunks.len() { "m=0" } else { "m=1" })
+        joined.push(body)
+    }
+    let zipped = std.enc.base64_decode_vec(std.bytes.of_str(joined), .Standard)?
+    let back = std.compress.deflate.inflate_zlib(zipped, std.compress.deflate.Options.default())?
+    assert back == pixels
+}
