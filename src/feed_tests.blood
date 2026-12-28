@@ -25,6 +25,18 @@ test "decoding keeps at least the detail the tile needs" {
     assert scale_for(874, 2000) == 8
 }
 
+test "only the rows between the first and last change are sent" {
+    let old = Vec.filled<u8>(80, 1)
+    let new = old.clone()
+    assert changed(old, new, 8) == (10, 10)
+    new[17] = 2
+    new[41] = 2
+    assert changed(old, new, 8) == (2, 6)
+    new[0] = 2
+    new[79] = 2
+    assert changed(old, new, 8) == (0, 10)
+}
+
 test "a picture is decoded no larger than it is shown" {
     assert size_for(1206, 2622, 704) == (324, 704)
     assert size_for(1206, 2622, 5000) == (1206, 2622)
@@ -53,8 +65,8 @@ test "the hardware decodes the right colours, and a broken picture is refused" {
         let low = (100 * 64 + 30) * 4
         assert out[high] > 220 && out[high + 2] < 40 && out[high + 3] == 255
         assert out[low] < 40 && out[low + 2] > 220
-        assert decode(chip, jpeg.view_of()[0..40], 128, false).is_none()
-        assert decode(chip, jpeg, 128, false).is_some()
+        assert decode(chip, jpeg.view_of()[0..40], 128).is_none()
+        assert decode(chip, jpeg, 128).is_some()
     }
 }
 
@@ -84,7 +96,7 @@ test "pictures arrive from every phone and a touch reaches only its own" {
             let list = phones("http://127.0.0.1:$port") ?? []
             let work = fork {
                 std.tasks.parallel_for(4) { k =>
-                    if k < 2 { watch(list[k], k, slots, false, waker, token) } else { steer(list[k - 2], k - 2, slots, token) }
+                    if k < 2 { watch(list[k], k, slots, .Packed, waker, token) } else { steer(list[k - 2], k - 2, slots, token) }
                 }
             }
             let streamed = eventually() { slots.with { mut all => all[0].decoded > 2 && all[1].decoded > 2 && all[0].input_up && all[1].input_up } }

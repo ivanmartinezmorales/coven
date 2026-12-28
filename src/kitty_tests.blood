@@ -4,8 +4,23 @@ priv const TILE: coven.layout.Tile = coven.layout.Tile { col: 4, row: 1, cols: 2
 
 test "a shared picture names its place, size and memory" {
     let out = std.bytes.Bytes.new()
-    draw_shared(mut out, 2, 300, 650, TILE, "/tmp/x")
+    draw_shared(mut out, 2, 300, 650, TILE, "/tmp/x", 0)
     assert out.to_str()? == "\u{1b}[2;5H\u{1b}_Ga=T,f=32,i=2,p=1,s=300,v=650,c=20,r=22,C=1,t=s;L3RtcC94\u{1b}\\"
+}
+
+test "squeezed pictures and changed rows give their size and place" {
+    let out = std.bytes.Bytes.new()
+    draw_shared(mut out, 2, 300, 650, TILE, "/tmp/x", 99)
+    draw_rows(mut out, 2, 300, 40, 12, "/tmp/x", 77)
+    assert out.to_str()? == "\u{1b}[2;5H\u{1b}_Ga=T,f=32,i=2,p=1,s=300,v=650,c=20,r=22,C=1,o=z,S=99,t=s;L3RtcC94\u{1b}\\\u{1b}_Ga=f,i=2,r=1,X=1,f=32,x=0,y=40,s=300,v=12,o=z,S=77,t=s;L3RtcC94\u{1b}\\"
+}
+
+test "replies name their picture, for whole pictures and for changed rows" {
+    assert read_reply(b"\x1b_Gi=1,p=1;OK\x1b\\") == .Some((1, true))
+    assert read_reply(b"\x1b_Gi=3,r=1;OK\x1b\\") == .Some((3, true))
+    assert read_reply(b"\x1b_Gi=2,p=1;EINVAL: invalid data\x1b\\") == .Some((2, false))
+    assert read_reply(b"\x1b[A") == .None
+    assert read_reply(b"\x1b_G;OK\x1b\\") == .None
 }
 
 test "an inline picture survives chunking" {

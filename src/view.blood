@@ -24,6 +24,8 @@ priv struct Pane {
     shown: Option<coven.feed.Frame>
     /// The picture in `shown` isn't on the terminal yet.
     stale: bool
+    /// The terminal doesn't hold the picture before `shown`, so changed rows alone won't do.
+    whole: bool
     /// When the terminal was sent a picture that it hasn't confirmed, or 0.
     sent_at: u64
     /// The shared memory that holds the picture last sent.
@@ -62,7 +64,7 @@ pub fn run(phones: Vec<coven.feed.Phone>, slots: view Mutex<Vec<coven.feed.Slot>
         focus: 0, everyone: false, held: .None, quit: false, seq: 0,
     }
     for _ in 0..phones.len() {
-        s.panes.push(Pane { shown: .None, stale: false, sent_at: 0, memory: "", drawn: 0, rate: 0, drawn_before: 0 })
+        s.panes.push(Pane { shown: .None, stale: false, whole: true, sent_at: 0, memory: "", drawn: 0, rate: 0, drawn_before: 0 })
     }
     arrange(mut s, slots)
     let input = Vec.filled<u8>(READ_BYTES, 0)
@@ -136,6 +138,7 @@ priv fn arrange(mut s: State, slots: view Mutex<Vec<coven.feed.Slot>>) {
     s.tiles = coven.layout.arrange(s.space, s.shapes)
     for p in mut s.panes {
         p.stale = p.shown.is_some()
+        p.whole = true
         p.sent_at = 0
     }
     // Small cells mean the terminal counts points, with two real pixels each way on a sharp display.
@@ -162,9 +165,12 @@ priv fn learn_shapes(mut s: State, slots: view Mutex<Vec<coven.feed.Slot>>) -> b
 /// Notes that the terminal finished with a picture, so the phone's next one can go.
 priv fn confirm(mut s: State, rx: [u8], span: std.bytes.Span) {
     let from = span.off.to_u64()
-    let .Some(reply) = terminal.parse_kitty_apc_reply(rx[from..from + span.len.to_u64()]) else { return }
-    let id = reply.image_id.to_u64()
-    if id >= 1 && id <= s.panes.len() { s.panes[id - 1].sent_at = 0 }
+    let .Some(reply) = coven.kitty.read_reply(rx[from..from + span.len.to_u64()]) else { return }
+    let (id, taken) = reply
+    if id < 1 || id > s.panes.len() { return }
+    s.panes[id - 1].sent_at = 0
+    // After a refusal the terminal may hold an older picture, or none.
+    if !taken { s.panes[id - 1].whole = true }
 }
 
 /// Queues messages for the phone at `to`, or for every phone.
@@ -258,7 +264,10 @@ priv fn label(mut g: terminal.Grid, s: State, phones: Vec<coven.feed.Phone>, slo
 /// Sends each phone's newest picture, but never a second one before the terminal took the first.
 priv fn draw(mut s: State, mut out: std.bytes.Bytes, slots: view Mutex<Vec<coven.feed.Slot>>, settings: Settings, now: u64) needs { coven.share.Shm, std.sys.Fs } {
     for i in 0..s.tiles.len() {
-        if s.panes[i].sent_at != 0 && now - s.panes[i].sent_at < DRAW_LIMIT_NS { continue }
+        if s.panes[i].sent_at != 0 {
+            if now - s.panes[i].sent_at < DRAW_LIMIT_NS { continue }
+            s.panes[i].whole = true
+        }
         let fresh = slots.with { mut all => std.mem.take(mut all[i].frame) }
         if fresh.is_some() {
             s.panes[i].shown = fresh
@@ -267,7 +276,11 @@ priv fn draw(mut s: State, mut out: std.bytes.Bytes, slots: view Mutex<Vec<coven
         if !s.panes[i].stale { continue }
         s.seq += 1
         let name = coven.share.name(settings.pid, i, s.seq)
-        if !put(mut out, s.panes[i].shown, i + 1, s.tiles[i], settings.carrier, name) { continue }
+        if !put(mut out, s.panes[i].shown, i + 1, s.tiles[i], settings.carrier, name, s.panes[i].whole) {
+            s.panes[i].whole = true
+            continue
+        }
+        s.panes[i].whole = false
         s.panes[i].memory = name
         s.panes[i].stale = false
         s.panes[i].sent_at = now
@@ -276,13 +289,26 @@ priv fn draw(mut s: State, mut out: std.bytes.Bytes, slots: view Mutex<Vec<coven
 }
 
 /// Adds one picture to `out`. False when there is none or it couldn't be shared.
-priv fn put(mut out: std.bytes.Bytes, shown: Option<coven.feed.Frame>, id: u64, t: coven.layout.Tile, carrier: coven.kitty.Carrier, name: str) -> bool needs { coven.share.Shm, std.sys.Fs } {
+priv fn put(mut out: std.bytes.Bytes, shown: Option<coven.feed.Frame>, id: u64, t: coven.layout.Tile, carrier: coven.kitty.Carrier, name: str, whole: bool) -> bool needs { coven.share.Shm, std.sys.Fs } {
     let .Some(f) = shown else { return false }
     if carrier is .Inline {
         coven.kitty.draw_inline(mut out, id, f.w, f.h, t, f.packed)
         return true
     }
-    if (try coven.share.publish(name, f.pixels)) is .Err(_) { return false }
-    coven.kitty.draw_shared(mut out, id, f.w, f.h, t, name)
+    if carrier is .Memory {
+        if (try coven.share.publish(name, f.pixels)) is .Err(_) { return false }
+        coven.kitty.draw_shared(mut out, id, f.w, f.h, t, name, 0)
+        return true
+    }
+    let all = f.rows == f.h.to_u64()
+    if whole && !all {
+        let squeezed = coven.feed.squeeze_rows(f, 0, f.h.to_u64())
+        if (try coven.share.publish(name, squeezed)) is .Err(_) { return false }
+        coven.kitty.draw_shared(mut out, id, f.w, f.h, t, name, squeezed.len())
+        return true
+    }
+    if (try coven.share.publish(name, f.squeezed)) is .Err(_) { return false }
+    if all { coven.kitty.draw_shared(mut out, id, f.w, f.h, t, name, f.squeezed.len()) }
+    else { coven.kitty.draw_rows(mut out, id, f.w, f.top, f.rows, name, f.squeezed.len()) }
     true
 }

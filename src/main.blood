@@ -133,8 +133,10 @@ priv fn watch(options: Options) -> u8
     let made: Vec<coven.feed.Slot> = []
     for _ in 0..n { made.push(coven.feed.Slot.new()) }
     let slots = Mutex.new(move made)
+    let in_rex = (std.sys.Env.var_non_empty("TERM_PROGRAM") ?? "") == "rex"
+    let carrier: coven.kitty.Carrier = if options.inline { .Inline } else if in_rex { .Packed } else { .Memory }
     let settings = coven.view.Settings {
-        carrier: if options.inline { .Inline } else { .Memory },
+        carrier,
         pid: std.sys.Process.pid(),
     }
     let host = terminal.Host.open()
@@ -151,7 +153,7 @@ priv fn watch(options: Options) -> u8
         let work = fork {
             std.tasks.parallel_for(n * 2) { k =>
                 if k < n {
-                    coven.feed.watch(phones[k], k, slots, options.inline, waker, token)
+                    coven.feed.watch(phones[k], k, slots, carrier, waker, token)
                 } else {
                     coven.feed.steer(phones[k - n], k - n, slots, token)
                 }

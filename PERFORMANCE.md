@@ -1,22 +1,24 @@
 # Performance
 
-**Six iPhone-sized streams run at 59 frames per second each, in one terminal pane, using about 15% of one CPU core.** The streams were sent at 60. When four screens are still, coven uses about 1% of a core.
+**Six iPhone-sized streams run at 59 frames per second each in one Rex pane. While all six scroll, coven uses about a quarter of one CPU core and Rex about half of one.** The streams were sent at 60.
 
-These numbers come from a test server, not from real simulators. The server sends eight app-like screens at an iPhone's full 1206×2622 resolution, as JPEGs of about 450 KB, using the parts of serve-sim's protocol that coven uses.
+These numbers come from a test server, not from real simulators. The server sends app-like screens at an iPhone's full 1206×2622 resolution, as JPEGs, using the parts of serve-sim's protocol that coven uses.
 
 ## Speed by number of phones
 
-| Phones | Sent to each | Drawn from each | coven's CPU, as a share of one core |
-|---|---|---|---|
-| 1 | 60 fps | 59 fps | 4% |
-| 2 | 60 fps | 59 fps | 6% |
-| 4 | 60 fps | 59 fps | 11–13% |
-| 6 | 60 fps | 59 fps | 15% |
-| 1 | 240 fps | 236 fps | 11% |
-| 4 | 240 fps | 63 fps | 28% |
-| 4, still screens | 5 fps | none needed | 1% |
+CPU is a share of one core. "Scrolling" changes nearly the whole screen in every picture. "Typing" changes one card.
 
-The terminal is now the limit. Rex used another 50% to 150% of a core in the 60 fps runs, far more than coven. On a busy machine, four phones fell to between 43 and 50 fps while coven was still decoding all 60.
+| Phones | Screen | Sent to each | Drawn from each | coven's CPU | Rex's CPU |
+|---|---|---|---|---|---|
+| 1 | Scrolling | 60 fps | 59 fps | 9% | 25% |
+| 2 | Scrolling | 60 fps | 60 fps | 16% | 43% |
+| 4 | Scrolling | 60 fps | 60 fps | 30% | 70% |
+| 6 | Scrolling | 60 fps | 59 fps | 26% | 53% |
+| 4 | Typing | 60 fps | 59 fps | 13% | 20% |
+| 6 | Typing | 60 fps | 59 fps | 16% | 22% |
+| 4 | Still | 5 fps | none needed | 1% | 8% |
+| 1 | Scrolling | 240 fps | 237 fps | 30% | 78% |
+| 4 | Scrolling | 240 fps | 212 fps | 112% | 197% |
 
 "Drawn" means Rex confirmed that it had taken the picture. It doesn't prove that each one was painted on the display.
 
@@ -26,18 +28,34 @@ Measured with one large phone at 60 fps and a script in place of the terminal, w
 
 | | Median | 95th percentile |
 |---|---|---|
-| Click to the phone's input connection | 2.4 ms | 4.3 ms |
-| Picture sent to draw command | 4.4 ms | 5.1 ms |
+| Click to the phone's input connection | 2.4 ms | 4.2 ms |
+| Picture sent to draw command, in Rex | 9.0 ms | 9.3 ms |
+| Picture sent to draw command, in other terminals | 4.4 ms | 4.8 ms |
 
-## What made it fast
+The Rex figure is higher because coven compresses the picture first. That saves Rex more time than it costs, as the next section shows.
 
-- **Hardware decoding.** The Mac's video hardware decodes each JPEG and shrinks it to the size shown. That took four phones at 60 fps from about 125% of a core to about 12%.
+## Rex was the bottleneck
+
+Once coven was fast, Rex used about ten times more CPU than coven did. Profiling showed why. Rex's server passes each picture on to its app, and it compresses the picture first, on one thread. For a 604×1312 picture that compression took about 12 of the 15 ms of CPU time that the server spent.
+
+Rex passes on pictures that arrive compressed without compressing them again. So in Rex, coven puts lightly compressed pixels in shared memory, which the Kitty graphics protocol allows:
+
+| How a 604×1312 picture is sent | Rex server's CPU | Pictures per second |
+|---|---|---|
+| Plain pixels in shared memory | 15.1 ms | 195 |
+| Compressed, through the pane | 6.1 ms | 171 |
+| Compressed, in shared memory | 1.7 ms | 645–670 |
+| Compressed, only a changed strip of 120 rows | 0.3 ms | 1,326 |
+
+coven also sends only the rows that changed. Together, these took Rex from 135–140% of a core to 70% with four phones scrolling, and to 20% with four phones typing. Other terminals get plain pixels, because they may not have this cost.
+
+## What else made it fast
+
+- **Hardware decoding.** The Mac's video hardware decodes each JPEG and shrinks it to the size shown. That took four phones at 60 fps from about 125% of a core to about 12%, before compression was added.
 - **Shared memory.** Handing a half-size picture to the terminal takes 0.15 ms, down from 3.2 ms with a plain file. The first version used Blood's `Fs.write`, which waits for the disk and held four phones to 32 fps.
 - **Skipping repeats.** serve-sim keeps sending a still screen five times a second. coven drops pictures identical to the last one.
 
-If the hardware refuses a picture, coven decodes it in software. For half size it decodes at full size and averages each 2×2 block, because Blood's decoder takes 9.3 ms to produce a half-size picture but 5.3 ms for a full-size one.
-
-`--inline` compresses pictures and sends them through the terminal instead. It also reached 59 fps with four phones, using about 60% of a core.
+If the hardware refuses a picture, coven decodes it in software.
 
 ## Limits of these numbers
 
@@ -46,4 +64,4 @@ If the hardware refuses a picture, coven decodes it in software. For half size i
 - Each speed run measured CPU over four seconds, on a laptop in normal use. Most were run once or twice.
 - CPU use doesn't show the work done by the video hardware itself.
 
-Measured on 27 December 2026 on an Apple M5 Pro with 24 GB of memory, on battery, with macOS 27.0.1, Rex 1.0.1 and Blood 0.0.25.
+Measured on 27 December 2026 on an Apple M5 Pro with 24 GB of memory, on battery, with macOS 27.0.1, Rex 1.0.2 and Blood 0.0.25.

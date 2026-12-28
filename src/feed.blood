@@ -9,13 +9,17 @@ pub struct Phone {
     pub input_url: str
 }
 
-/// One decoded picture as RGBA. `packed` holds the same pixels for [[coven.kitty.draw_inline]] when
-/// the terminal can't read files from this machine.
+/// One decoded picture as RGBA. `packed` holds the same pixels for [[coven.kitty.draw_inline]].
 pub struct Frame {
     pub w: u32
     pub h: u32
     pub pixels: Vec<u8>
     pub packed: str
+    /// The rows that may differ from the picture before, and those rows squeezed for
+    /// [[coven.kitty.Carrier.Packed]].
+    pub top: u64
+    pub rows: u64
+    pub squeezed: Vec<u8>
 }
 
 /// What the tasks and the interface share about one phone.
@@ -110,7 +114,7 @@ pub fn size_for(w: u64, h: u64, want: u64) -> (u64, u64) {
     (std.num.max((w * want + h / 2) / h, 1), want)
 }
 
-pub fn decode(chip: u64, jpeg: [u8], want_h: u64, inline: bool) -> Option<(Frame, (u64, u64))> needs { coven.chip.Chip } {
+pub fn decode(chip: u64, jpeg: [u8], want_h: u64) -> Option<(Frame, (u64, u64))> needs { coven.chip.Chip } {
     let .Some(head) = image.probe(jpeg, image.Caps {}) else { return .None }
     let full = (head.w.to_u64(), head.h.to_u64())
     let (w, h) = size_for(full.0, full.1, want_h)
@@ -119,8 +123,23 @@ pub fn decode(chip: u64, jpeg: [u8], want_h: u64, inline: bool) -> Option<(Frame
         let .Some(plain) = decode_plain(jpeg, full, want_h) else { return .None }
         img = plain
     }
-    let packed = if inline { coven.kitty.pack(img.pixels) } else { "" }
-    .Some((Frame { w: img.w, h: img.h, pixels: img.pixels, packed }, full))
+    .Some((Frame { w: img.w, h: img.h, pixels: img.pixels, packed: "", top: 0, rows: img.h.to_u64(), squeezed: [] }, full))
+}
+
+/// The first row that differs between two pictures of the same size, and the row after the last one.
+pub fn changed(old: [u8], new: [u8], stride: u64) -> (u64, u64) requires stride > 0 && old.len() == new.len() {
+    let rows = new.len() / stride
+    let from: u64 = 0
+    while from < rows && std.slice.eq(old[from * stride..(from + 1) * stride], new[from * stride..(from + 1) * stride]) { from += 1 }
+    let to = rows
+    while to > from && std.slice.eq(old[(to - 1) * stride..to * stride], new[(to - 1) * stride..to * stride]) { to -= 1 }
+    (from, to)
+}
+
+/// The picture's rows from `top`, squeezed.
+pub fn squeeze_rows(f: Frame, top: u64, rows: u64) -> Vec<u8> {
+    let stride = f.w.to_u64() * 4
+    coven.kitty.squeeze(f.pixels.view_of()[top * stride..(top + rows) * stride])
 }
 
 /// Decodes without the hardware, for pictures that it refuses.
@@ -133,17 +152,17 @@ priv fn decode_plain(jpeg: [u8], full: (u64, u64), want_h: u64) -> Option<image.
 }
 
 /// Keeps `slots[i]` filled with the phone's newest picture until cancelled.
-pub fn watch(phone: Phone, i: u64, slots: view Mutex<Vec<Slot>>, inline: bool, waker: terminal.Waker, token: std.tasks.CancelToken)
+pub fn watch(phone: Phone, i: u64, slots: view Mutex<Vec<Slot>>, carrier: coven.kitty.Carrier, waker: terminal.Waker, token: std.tasks.CancelToken)
     needs { coven.chip.Chip, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, terminal.TermWakeSys } {
     while !token.is_cancelled() {
-        let _: Option<()> = try stream_once(phone, i, slots, inline, waker)
+        let _: Option<()> = try stream_once(phone, i, slots, carrier, waker)
         slots.with { mut all => all[i].screen_up = false }
         let _ = waker.wake()
         let _ = token.wait_timeout(RETRY_NS)
     }
 }
 
-priv fn stream_once(phone: Phone, i: u64, slots: view Mutex<Vec<Slot>>, inline: bool, waker: terminal.Waker)
+priv fn stream_once(phone: Phone, i: u64, slots: view Mutex<Vec<Slot>>, carrier: coven.kitty.Carrier, waker: terminal.Waker)
     needs { coven.chip.Chip, std.sys.Net, std.sys.Poll, std.sys.Clock, terminal.TermWakeSys }
     fails { http.ClientError, coven.mjpeg.Broken } {
     provide { http.TlsNone, http.LiteralLookup } {
@@ -155,15 +174,34 @@ priv fn stream_once(phone: Phone, i: u64, slots: view Mutex<Vec<Slot>>, inline: 
         let reader = coven.mjpeg.Reader.new()
         // The picture last decoded, and the detail it was decoded for.
         let last: (Vec<u8>, u64) = ([], 0)
+        let before: (u32, u32, Vec<u8>) = (0, 0, [])
         while s.next_chunk()? is .Some(chunk) {
             reader.push(chunk)
             let .Some(jpeg) = reader.newest()? else { continue }
             let want_h = slots.with { mut all => all[i].want_h }
             // A phone with a still screen sends the same picture again and again.
             if last.1 == want_h && last.0 == jpeg { continue }
-            let .Some(made) = decode(chip, jpeg, want_h, inline) else { continue }
+            let .Some(made) = decode(chip, jpeg, want_h) else { continue }
             last = (jpeg, want_h)
             let (frame, full) = made
+            if carrier is .Inline { frame.packed = coven.kitty.pack(frame.pixels) }
+            if carrier is .Packed {
+                if before.0 == frame.w && before.1 == frame.h {
+                    let (from, to) = changed(before.2, frame.pixels, frame.w.to_u64() * 4)
+                    // A picture that the interface never took leaves its changes to this one.
+                    let missed = slots.with { mut all => std.mem.take(mut all[i].frame) }
+                    if missed is .Some(m) {
+                        if from == to { from = m.top; to = m.top + m.rows }
+                        from = std.num.min(from, m.top)
+                        to = std.num.min(std.num.max(to, m.top + m.rows), frame.h.to_u64())
+                    }
+                    if from == to { continue }
+                    frame.top = from
+                    frame.rows = to - from
+                }
+                before = (frame.w, frame.h, frame.pixels.clone())
+                frame.squeezed = squeeze_rows(frame, frame.top, frame.rows)
+            }
             slots.with { mut all =>
                 all[i].frame = .Some(frame)
                 all[i].shape = .Some(full)

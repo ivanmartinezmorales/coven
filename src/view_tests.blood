@@ -11,7 +11,7 @@ priv fn sample() -> State {
     }
 }
 
-priv fn blank() -> Pane { Pane { shown: .None, stale: false, sent_at: 0, memory: "", drawn: 0, rate: 0, drawn_before: 0 } }
+priv fn blank() -> Pane { Pane { shown: .None, stale: false, whole: true, sent_at: 0, memory: "", drawn: 0, rate: 0, drawn_before: 0 } }
 
 /// Runs `events` on two connected phones and returns how many messages each was sent.
 priv fn after(mut s: State, events: Vec<terminal.Event>) -> (u64, u64) {

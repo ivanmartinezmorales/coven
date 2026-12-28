@@ -51,9 +51,9 @@ npx serve-sim                     # leave this running
 
 ## How it works
 
-Each phone has one task that reads its MJPEG stream and one that sends its input. The Mac's video hardware decodes each picture and shrinks it to the size it is shown at. Pictures reach the terminal through shared memory, and are skipped when the screen hasn't changed. A phone's next picture is sent only after the terminal confirms the last one, and pictures that arrive in between are dropped, so a slow terminal never falls behind.
+Each phone has one task that reads its MJPEG stream and one that sends its input. The Mac's video hardware decodes each picture and shrinks it to the size it is shown at. Pictures reach the terminal through shared memory, and are skipped when the screen hasn't changed. In Rex, only the rows that changed are sent, compressed. A phone's next picture is sent only after the terminal confirms the last one, and pictures that arrive in between are dropped, so a slow terminal never falls behind.
 
-In tests with iPhone-sized pictures, six streams ran at 59 frames per second each, using about 15% of one CPU core. [PERFORMANCE.md](PERFORMANCE.md) has the measurements and their limits.
+In tests with iPhone-sized pictures, six scrolling streams ran at 59 frames per second each, using about a quarter of one CPU core. [PERFORMANCE.md](PERFORMANCE.md) has the measurements and their limits.
 
 Quit with Ctrl+Q rather than closing the pane: closing it could leave up to one picture per phone in shared memory until you restart.
 
