@@ -16,7 +16,6 @@ priv const HINTS_ALL: str = " ALL PHONES get every touch and key   ^B back to on
 
 pub struct Settings {
     pub carrier: coven.kitty.Carrier
-    pub temp_dir: str
     pub pid: u32
 }
 
@@ -27,7 +26,8 @@ priv struct Pane {
     stale: bool
     /// When the terminal was sent a picture that it hasn't confirmed, or 0.
     sent_at: u64
-    file: str
+    /// The shared memory that holds the picture last sent.
+    memory: str
     drawn: u64
     rate: u64
     drawn_before: u64
@@ -54,7 +54,7 @@ pub struct Summary {
 
 /// Runs until the person quits or the terminal goes away.
 pub fn run(phones: Vec<coven.feed.Phone>, slots: view Mutex<Vec<coven.feed.Slot>>, wake: terminal.WakeChannel, mut host: terminal.Host, settings: Settings) -> Summary
-    needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+    needs { coven.share.Shm, std.sys.Fs, std.sys.Env, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
     let size = host.size()
     let screen = terminal.Screen.from_caps(terminal.caps_from_env(), .Dark, size.ws_col, size.ws_row)
     let s = State {
@@ -62,7 +62,7 @@ pub fn run(phones: Vec<coven.feed.Phone>, slots: view Mutex<Vec<coven.feed.Slot>
         focus: 0, everyone: false, held: .None, quit: false, seq: 0,
     }
     for _ in 0..phones.len() {
-        s.panes.push(Pane { shown: .None, stale: false, sent_at: 0, file: "", drawn: 0, rate: 0, drawn_before: 0 })
+        s.panes.push(Pane { shown: .None, stale: false, sent_at: 0, memory: "", drawn: 0, rate: 0, drawn_before: 0 })
     }
     arrange(mut s, slots)
     let input = Vec.filled<u8>(READ_BYTES, 0)
@@ -114,8 +114,8 @@ pub fn run(phones: Vec<coven.feed.Phone>, slots: view Mutex<Vec<coven.feed.Slot>
     let out = std.bytes.Bytes.new()
     coven.kitty.clear(mut out)
     let _ = host.write(out.view_of())
-    // The terminal deletes each file it reads, so only unread ones are left.
-    for p in s.panes { if !p.file.is_empty() { let _ = try std.sys.Fs.remove(p.file) } }
+    // The terminal removes what it reads, so only unread pictures are left.
+    for p in s.panes { if !p.memory.is_empty() { let _ = coven.share.remove(p.memory) } }
     Summary { drawn: [p.drawn for p in s.panes], ran_ns: std.perf.now_ns() - started }
 }
 
@@ -244,7 +244,7 @@ priv fn label(mut g: terminal.Grid, s: State, phones: Vec<coven.feed.Phone>, slo
     for i in 0..s.tiles.len() {
         let t = s.tiles[i]
         let (screen_up, input_up) = up[i]
-        let state = if !screen_up { "connecting" } else if !input_up { "view only" } else { "${s.panes[i].rate} fps" }
+        let state = if !screen_up { "connecting" } else if !input_up { "view only" } else if s.panes[i].rate == 0 { "still" } else { "${s.panes[i].rate} fps" }
         let style = if i == s.focus || s.everyone { loud } else { quiet }
         let title = " ${phones[i].name}  $state "
         let wide = std.num.min(title.len(), t.title_cols)
@@ -256,7 +256,7 @@ priv fn label(mut g: terminal.Grid, s: State, phones: Vec<coven.feed.Phone>, slo
 }
 
 /// Sends each phone's newest picture, but never a second one before the terminal took the first.
-priv fn draw(mut s: State, mut out: std.bytes.Bytes, slots: view Mutex<Vec<coven.feed.Slot>>, settings: Settings, now: u64) needs { std.sys.Fs } {
+priv fn draw(mut s: State, mut out: std.bytes.Bytes, slots: view Mutex<Vec<coven.feed.Slot>>, settings: Settings, now: u64) needs { coven.share.Shm, std.sys.Fs } {
     for i in 0..s.tiles.len() {
         if s.panes[i].sent_at != 0 && now - s.panes[i].sent_at < DRAW_LIMIT_NS { continue }
         let fresh = slots.with { mut all => std.mem.take(mut all[i].frame) }
@@ -266,31 +266,23 @@ priv fn draw(mut s: State, mut out: std.bytes.Bytes, slots: view Mutex<Vec<coven
         }
         if !s.panes[i].stale { continue }
         s.seq += 1
-        let path = std.path.join(settings.temp_dir, coven.kitty.temp_name(settings.pid, i, s.seq))
-        if !put(mut out, s.panes[i].shown, i + 1, s.tiles[i], settings.carrier, path) { continue }
-        s.panes[i].file = path
+        let name = coven.share.name(settings.pid, i, s.seq)
+        if !put(mut out, s.panes[i].shown, i + 1, s.tiles[i], settings.carrier, name) { continue }
+        s.panes[i].memory = name
         s.panes[i].stale = false
         s.panes[i].sent_at = now
         s.panes[i].drawn += 1
     }
 }
 
-/// Adds one picture to `out`. False when there is none or its file couldn't be written.
-priv fn put(mut out: std.bytes.Bytes, shown: Option<coven.feed.Frame>, id: u64, t: coven.layout.Tile, carrier: coven.kitty.Carrier, path: str) -> bool needs { std.sys.Fs } {
+/// Adds one picture to `out`. False when there is none or it couldn't be shared.
+priv fn put(mut out: std.bytes.Bytes, shown: Option<coven.feed.Frame>, id: u64, t: coven.layout.Tile, carrier: coven.kitty.Carrier, name: str) -> bool needs { coven.share.Shm, std.sys.Fs } {
     let .Some(f) = shown else { return false }
     if carrier is .Inline {
         coven.kitty.draw_inline(mut out, id, f.w, f.h, t, f.packed)
         return true
     }
-    if (try save(path, f.pixels)) is .Err(_) { return false }
-    coven.kitty.draw_file(mut out, id, f.w, f.h, t, path)
+    if (try coven.share.publish(name, f.pixels)) is .Err(_) { return false }
+    coven.kitty.draw_shared(mut out, id, f.w, f.h, t, name)
     true
-}
-
-/// Writes a new file that only this user can read. `Fs.write` would wait for the disk to make the
-/// file crash-safe, which takes longer than decoding the picture.
-priv fn save(path: str, pixels: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
-    defer { std.sys.Fs.close(move fd) ?? () }
-    std.sys.Fs.write_all(fd, pixels.view_of())?
 }

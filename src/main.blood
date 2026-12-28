@@ -59,7 +59,7 @@ priv fn parse(args: Vec<str>) -> Options fails { Misuse } {
 pub fn main() -> u8
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
     provide {
-        std.tasks.PoolTasks, std.os.Libc, std.os.ExitCleanup,
+        std.tasks.PoolTasks, std.os.Libc, std.os.ExitCleanup, coven.share.Shm,
         terminal.HostSys, terminal.TermWakeSys, terminal.TermWakeCtlSys
     } { start() }
 }
@@ -67,7 +67,7 @@ pub fn main() -> u8
 priv fn start() -> u8
     needs {
         std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Env, std.sys.Stdio,
-        std.sys.Process, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup,
+        std.sys.Process, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup, coven.share.Shm,
         terminal.HostSys, terminal.TermWakeSys, terminal.TermWakeCtlSys
     } {
     let options = parse(std.os.args()) catch {
@@ -116,7 +116,7 @@ priv fn start() -> u8
 priv fn watch(options: Options) -> u8
     needs {
         std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Env, std.sys.Stdio,
-        std.sys.Process, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup,
+        std.sys.Process, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup, coven.share.Shm,
         terminal.HostSys, terminal.TermWakeSys, terminal.TermWakeCtlSys
     } {
     let phones = coven.feed.phones(options.url) catch {
@@ -134,8 +134,7 @@ priv fn watch(options: Options) -> u8
     for _ in 0..n { made.push(coven.feed.Slot.new()) }
     let slots = Mutex.new(move made)
     let settings = coven.view.Settings {
-        carrier: if options.inline { .Inline } else { .File },
-        temp_dir: std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp",
+        carrier: if options.inline { .Inline } else { .Memory },
         pid: std.sys.Process.pid(),
     }
     let host = terminal.Host.open()

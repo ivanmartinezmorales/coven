@@ -37,7 +37,7 @@ npx serve-sim                     # leave this running
 |---|---|
 | `--url URL` | Use a serve-sim other than `http://127.0.0.1:3200`. The host must be an IP address. |
 | `--demo [N]` | Show N drawn phones, 2 by default and 6 at most. |
-| `--inline` | Send pictures through the terminal instead of temporary files, for use over SSH. |
+| `--inline` | Send pictures through the terminal instead of shared memory, for use over SSH. |
 | `--stats` | Print how many pictures were drawn on the way out. |
 
 | Input | What it does |
@@ -51,11 +51,11 @@ npx serve-sim                     # leave this running
 
 ## How it works
 
-Each phone has one task that reads its MJPEG stream and one that sends its input. The JPEG decoder shrinks each picture while decoding, so a phone shown small costs less. A phone's next picture is sent only after the terminal confirms the last one, and pictures that arrive in between are dropped, so a slow terminal never falls behind.
+Each phone has one task that reads its MJPEG stream and one that sends its input. Pictures are shrunk to about the size they are shown at, reach the terminal through shared memory, and are skipped when the screen hasn't changed. A phone's next picture is sent only after the terminal confirms the last one, and pictures that arrive in between are dropped, so a slow terminal never falls behind.
 
 In tests with iPhone-sized pictures, four streams ran at 59 frames per second each. [PERFORMANCE.md](PERFORMANCE.md) has the measurements and their limits.
 
-Quit with Ctrl+Q rather than closing the pane: closing it can leave one temporary picture per phone behind.
+Quit with Ctrl+Q rather than closing the pane: closing it could leave up to one picture per phone in shared memory until you restart.
 
 ## Work on it
 

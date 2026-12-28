@@ -4,17 +4,14 @@ namespace coven.kitty
 /// How a picture reaches the terminal.
 @derive(Copy, std.Eq, std.Show)
 pub enum Carrier {
-    /// A temporary file that the terminal reads and deletes. Fast, but only on the same machine.
-    File
+    /// Shared memory that the terminal reads and removes. Fast, but only on the same machine.
+    Memory
     /// Compressed inside the escape sequence. Slower, but works over SSH.
     Inline
 }
 
 /// The protocol's limit on one escape sequence's payload.
 priv const CHUNK: u64 = 4096
-
-/// A name the protocol lets a terminal delete: it must contain `tty-graphics-protocol`.
-pub fn temp_name(pid: u32, id: u64, seq: u64) -> str { "tty-graphics-protocol-coven-$pid-$id-$seq" }
 
 /// Pixels ready for [[draw_inline]].
 pub fn pack(pixels: [u8]) -> str {
@@ -25,10 +22,10 @@ priv fn head(mut out: std.bytes.Bytes, id: u64, w: u32, h: u32, t: coven.layout.
     out.push_str("\u{1b}[${t.row + 1};${t.col + 1}H\u{1b}_Ga=T,f=32,i=$id,p=1,s=$w,v=$h,c=${t.cols},r=${t.rows},C=1")
 }
 
-/// Draws the RGBA pixels in the file at `path` over the tile.
-pub fn draw_file(mut out: std.bytes.Bytes, id: u64, w: u32, h: u32, t: coven.layout.Tile, path: str) {
+/// Draws the RGBA pixels that [[coven.share.publish]] put in shared memory over the tile.
+pub fn draw_shared(mut out: std.bytes.Bytes, id: u64, w: u32, h: u32, t: coven.layout.Tile, name: str) {
     head(mut out, id, w, h, t)
-    out.push_str(",t=t;${std.enc.base64_str(std.bytes.of_str(path), .Standard)}\u{1b}\\")
+    out.push_str(",t=s;${std.enc.base64_str(std.bytes.of_str(name), .Standard)}\u{1b}\\")
 }
 
 /// Draws pixels from [[pack]] over the tile.

@@ -2,10 +2,10 @@ namespace coven.kitty
 
 priv const TILE: coven.layout.Tile = coven.layout.Tile { col: 4, row: 1, cols: 20, rows: 22 }
 
-test "a file picture names its place, size and path" {
+test "a shared picture names its place, size and memory" {
     let out = std.bytes.Bytes.new()
-    draw_file(mut out, 2, 300, 650, TILE, "/tmp/x")
-    assert out.to_str()? == "\u{1b}[2;5H\u{1b}_Ga=T,f=32,i=2,p=1,s=300,v=650,c=20,r=22,C=1,t=t;L3RtcC94\u{1b}\\"
+    draw_shared(mut out, 2, 300, 650, TILE, "/tmp/x")
+    assert out.to_str()? == "\u{1b}[2;5H\u{1b}_Ga=T,f=32,i=2,p=1,s=300,v=650,c=20,r=22,C=1,t=s;L3RtcC94\u{1b}\\"
 }
 
 test "an inline picture survives chunking" {

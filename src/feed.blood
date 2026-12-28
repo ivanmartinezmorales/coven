@@ -108,7 +108,12 @@ priv fn decode(jpeg: [u8], want_h: u64, inline: bool) -> Option<(Frame, (u64, u6
     let caps = image.Caps {}
     let .Some(head) = image.probe(jpeg, caps) else { return .None }
     let full = (head.w.to_u64(), head.h.to_u64())
-    let .Some(img) = (try image.jpeg_decode(jpeg, caps, scale_for(full.1, want_h))).ok() else { return .None }
+    let scale = scale_for(full.1, want_h)
+    let half = scale == 4
+    let .Some(img) = (try image.jpeg_decode(jpeg, caps, if half { 8 } else { scale })).ok() else { return .None }
+    if half {
+        img = image.Image { w: img.w / 2, h: img.h / 2, pixels: coven.shrink.halve(img.pixels, full.0, full.1) }
+    }
     let packed = if inline { coven.kitty.pack(img.pixels) } else { "" }
     .Some((Frame { w: img.w, h: img.h, pixels: img.pixels, packed }, full))
 }
@@ -132,11 +137,16 @@ priv fn stream_once(phone: Phone, i: u64, slots: view Mutex<Vec<Slot>>, inline: 
         defer http.HttpStream.close(move s)
         if !s.is_ok() { return }
         let reader = coven.mjpeg.Reader.new()
+        // The picture last decoded, and the detail it was decoded for.
+        let last: (Vec<u8>, u64) = ([], 0)
         while s.next_chunk()? is .Some(chunk) {
             reader.push(chunk)
             let .Some(jpeg) = reader.newest()? else { continue }
             let want_h = slots.with { mut all => all[i].want_h }
+            // A phone with a still screen sends the same picture again and again.
+            if last.1 == want_h && last.0 == jpeg { continue }
             let .Some(made) = decode(jpeg, want_h, inline) else { continue }
+            last = (jpeg, want_h)
             let (frame, full) = made
             slots.with { mut all =>
                 all[i].frame = .Some(frame)

@@ -1,0 +1,17 @@
+namespace coven.share
+
+test "shared pixels last until they are removed, and a name is used once" {
+    provide { std.sys.SystemFs, Shm } {
+        let called = name(4_000_000_000, 9, 1)
+        let _ = remove(called)
+        let pixels = Vec.filled<u8>(100_000, 7)
+        publish(called, pixels)?
+        assert (try publish(called, pixels)) is .Err(_)
+        assert remove(called)
+        assert !remove(called)
+    }
+}
+
+test "names fit the system's limit" {
+    assert name(99_999, 6, 999_999_999_999).len() <= 31
+}

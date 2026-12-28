@@ -1,0 +1,51 @@
+/// Shared memory: hands pixels to the terminal without a file or a copy through the pane.
+namespace coven.share
+
+pub extern service Shm {
+    fn shm_open(name: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "shm_open";
+    fn shm_unlink(name: std.ffi.CStr) -> i32 fails { std.os.Errno } = "shm_unlink";
+    fn mmap(at: u64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap";
+    fn munmap(at: u64, len: u64) -> i32 = "munmap";
+    fn memcpy(to: u64, from: [u8]) -> u64 = "memcpy";
+}
+
+/// macOS values: create, fail if it exists, read and write.
+priv const CREATE: i32 = 0xA02
+priv const OWNER_ONLY: u32 = 0o600
+priv const READ_WRITE: i32 = 3
+priv const SHARED: i32 = 1
+priv const MAP_FAILED: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// The pixels could not be shared.
+@derive(Copy, std.Eq, std.Show)
+pub struct Failed {}
+
+/// macOS allows 31 bytes for the whole name.
+pub fn name(pid: u32, id: u64, seq: u64) -> str { "/coven.$pid.$id.$seq" }
+
+/// Puts `pixels` in new shared memory called `name`, which only this user can read. The terminal
+/// removes it after reading it.
+pub fn publish(name: str, pixels: [u8]) needs { Shm, std.sys.Fs } fails { Failed } {
+    provide { std.mem.Arena } {
+        let .Ok(c_name) = try std.ffi.CStr.from_str(name) else { fail Failed {} }
+        let .Ok(raw) = try Shm.shm_open(c_name, CREATE, OWNER_ONLY) else { fail Failed {} }
+        let fd = std.os.from_raw(raw)
+        let sized = try std.sys.Fs.truncate(fd, pixels.len())
+        let at = if sized.is_ok() { Shm.mmap(0, pixels.len(), READ_WRITE, SHARED, raw, 0) } else { MAP_FAILED }
+        std.sys.Fs.close(move fd) ?? ()
+        if at == MAP_FAILED {
+            let _ = try Shm.shm_unlink(c_name)
+            fail Failed {}
+        }
+        let _ = Shm.memcpy(at, pixels)
+        let _ = Shm.munmap(at, pixels.len())
+    }
+}
+
+/// Removes shared memory that the terminal may not have read. False when it was already gone.
+pub fn remove(name: str) -> bool needs { Shm } {
+    provide { std.mem.Arena } {
+        let .Ok(c_name) = try std.ffi.CStr.from_str(name) else { return false }
+        (try Shm.shm_unlink(c_name)).is_ok()
+    }
+}

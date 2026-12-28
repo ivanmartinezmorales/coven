@@ -1,6 +1,6 @@
 # Performance
 
-**Four iPhone-sized streams run at 59 frames per second each, in one terminal pane, using about 1.3 CPU cores.** The streams were sent at 60.
+**Four iPhone-sized streams run at 59 frames per second each, in one terminal pane, using about 1.3 CPU cores.** The streams were sent at 60. When all four screens are still, coven uses about 1% of one core.
 
 These numbers come from a test server, not from real simulators. The server sends eight app-like screens at an iPhone's full 1206×2622 resolution, as JPEGs of about 450 KB, using the parts of serve-sim's protocol that coven uses.
 
@@ -8,44 +8,45 @@ These numbers come from a test server, not from real simulators. The server send
 
 | Phones | Sent to each | Drawn from each | coven's CPU |
 |---|---|---|---|
-| 1 | 60 fps | 59 fps | 0.6 cores |
-| 2 | 60 fps | 59–60 fps | 1.3 cores |
-| 4 | 60 fps | 59 fps | 1.3–1.4 cores |
-| 6 | 60 fps | 47 fps | 2.1 cores |
-| 1 | 240 fps | 105 fps | 1.1 cores |
-| 4 | 240 fps | 65 fps | 4.2 cores |
+| 1 | 60 fps | 59 fps | 0.4 cores |
+| 2 | 60 fps | 59 fps | 0.8 cores |
+| 4 | 60 fps | 59 fps | 1.3 cores |
+| 6 | 60 fps | 52–54 fps | 1.9–2.0 cores |
+| 1 | 240 fps | 149 fps | 1.1 cores |
+| 4 | 240 fps | 73–74 fps | 4.1 cores |
+| 4, still screens | 5 fps | none needed | 0.01 cores |
 
-Four phones cost about the same as two because each is drawn smaller, and coven decodes only the detail it needs. The terminal does work too: Rex used another 1.1 to 1.3 cores with four phones at 60 fps.
+The terminal does work too: Rex used another 1.1 to 2.1 cores in the 60 fps runs.
 
 "Drawn" means Rex confirmed that it had taken the picture. It doesn't prove that each one was painted on the display.
 
 ## Delay
 
-Measured with one large phone and a script in place of the terminal, which leaves out the terminal's own delay:
+Measured with one large phone at 60 fps and a script in place of the terminal, which leaves out the terminal's own delay:
 
 | | Median | 95th percentile |
 |---|---|---|
-| Click to the phone's input connection | 2.4 ms | 4.6 ms |
-| Picture sent to draw command | 21.8 ms | 25.0 ms |
+| Click to the phone's input connection | 2.6 ms | 4.6 ms |
+| Picture sent to draw command | 6.9 ms | 7.7 ms |
 
-## The slow part wasn't the decoder
+## Where the time goes
 
-The first version managed only 32 fps with four phones. Decoding looked like the obvious cause, but timing each step showed otherwise:
+Decoding the JPEG is nearly all of it. From a received JPEG to the draw command, one picture takes 5.9 ms on one core when the phone is about 1300 pixels tall in the terminal, and 4.8 ms when it is about 650.
 
-| Step, for one full-size picture | Median |
-|---|---|
-| Decode the JPEG | 5.5 ms |
-| Write the pixels with Blood's `Fs.write` | 21.6 ms |
-| Write the pixels to a plain new file | 3.7 ms |
+Four changes got it there:
 
-coven hands each picture to the terminal in a temporary file. `Fs.write` makes a file crash-safe, which cost at least 13 ms even for a small picture. These files live for a few milliseconds, so that safety is wasted. Switching to a plain write took four phones from 32 to 59 fps.
+- **No waiting for the disk.** Pictures first went to the terminal in temporary files written with Blood's `Fs.write`, which makes a file crash-safe. That cost at least 13 ms per picture and held four phones to 32 fps.
+- **Shared memory instead of files.** Handing over a half-size picture takes 0.15 ms, down from 3.2 ms with a plain file.
+- **Halving after decoding.** Blood's decoder takes 9.3 ms to produce a half-size picture but 5.3 ms for a full-size one. coven decodes at full size and averages each 2×2 block itself.
+- **Skipping repeats.** serve-sim keeps sending a still screen five times a second. coven drops pictures identical to the last one, which cut four still phones from 11.5% to 0.9% of a core.
 
-`--inline` compresses pictures and sends them through the terminal instead. It also reached 59 fps with four phones, using 1.7 cores.
+`--inline` compresses pictures and sends them through the terminal instead. It also reached 59 fps with four phones, using 1.6 cores.
 
 ## Limits of these numbers
 
 - Real simulators haven't been tested. They also need CPU and memory of their own, which isn't counted here.
 - The speed table is from an 80×24 pane. A larger pane shows larger phones, which cost more to decode and draw.
-- Each speed run measured CPU over four seconds, on a laptop in normal use. Most were run once.
+- Each speed run measured CPU over four seconds, on a laptop in normal use. Most were run once or twice.
+- Small phones still cost a full-size decode, because serve-sim can't send smaller live pictures.
 
 Measured on 27 December 2026 on an Apple M5 Pro with 24 GB of memory, on battery, with macOS 27.0.1, Rex 1.0.1 and Blood 0.0.25.
